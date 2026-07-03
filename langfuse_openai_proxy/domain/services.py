@@ -861,6 +861,24 @@ class TracingService:
                                     yield f"data: {json.dumps(data)}\n\n"
                                 break
                             continue
+                        # Build the delta. Three cases:
+                        #  1. content present → emit it (unchanged).
+                        #  2. content empty but reasoning present and we are NOT
+                        #     folding → emit reasoning verbatim. This is the shim
+                        #     path: the Anthropic translator reads delta.reasoning
+                        #     and emits a thinking_delta block. Mirrors the non-
+                        #     stream path (_ollama_native_to_openai) and the
+                        #     OpenAI-compat stream path, both of which forward
+                        #     reasoning. Without this the shim turns a reasoning-
+                        #     only chunk into delta={} and the translator starves.
+                        #  3. otherwise (no content, no reasoning, or fold already
+                        #     happened above) → empty delta.
+                        if content:
+                            delta = {"content": content}
+                        elif reasoning and not reasoning_as_content:
+                            delta = {"reasoning": reasoning}
+                        else:
+                            delta = {}
                         data = {
                             "id": completion_id,
                             "object": "chat.completion.chunk",
@@ -869,7 +887,7 @@ class TracingService:
                             "choices": [
                                 {
                                     "index": 0,
-                                    "delta": {"content": content} if content else {},
+                                    "delta": delta,
                                     "finish_reason": finish,
                                 }
                             ],
@@ -950,13 +968,14 @@ class TracingService:
         # _wants_ollama_native() and chat_completion() for the full rationale.
         if _wants_ollama_native(request.extra_params):
             collected_content = []
+            collected_reasoning = []
             try:
                 async for sse_chunk in self._ollama_native_stream(
                     request, reasoning_as_content=reasoning_as_content
                 ):
                     yield sse_chunk
                     # Pull the delta text back out for tracing. Format matches
-                    # what _ollama_native_stream emits.
+                    # what _ollama_native_stream emits (content and/or reasoning).
                     if sse_chunk.startswith("data: ") and sse_chunk != "data: [DONE]\n\n":
                         try:
                             payload = json.loads(sse_chunk[6:])
@@ -965,9 +984,18 @@ class TracingService:
                                 delta = choices[0].get("delta") or {}
                                 if delta.get("content"):
                                     collected_content.append(delta["content"])
+                                if delta.get("reasoning"):
+                                    collected_reasoning.append(delta["reasoning"])
                         except json.JSONDecodeError:
                             pass
-                generation.update(output="".join(collected_content))
+                # When the model emitted only reasoning and we did not fold it
+                # into content, the trace would otherwise record output=NULL.
+                # Surface the reasoning text so Langfuse shows what the model
+                # actually produced. If we folded, content already holds it.
+                output = "".join(collected_content)
+                if not output and collected_reasoning and not reasoning_as_content:
+                    output = "".join(collected_reasoning)
+                generation.update(output=output)
             except Exception as e:
                 generation.update(level="ERROR", status_message=str(e))
                 raise
