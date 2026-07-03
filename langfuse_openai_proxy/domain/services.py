@@ -988,23 +988,26 @@ class TracingService:
                                     collected_reasoning.append(delta["reasoning"])
                         except json.JSONDecodeError:
                             pass
-                # When the model emitted only reasoning and we did not fold it
-                # into content, the trace would otherwise record output=NULL.
-                # Surface the reasoning text so Langfuse shows what the model
-                # actually produced. If we folded, content already holds it.
-                output = "".join(collected_content)
-                if not output and collected_reasoning and not reasoning_as_content:
-                    output = "".join(collected_reasoning)
-                generation.update(output=output)
             except Exception as e:
                 generation.update(level="ERROR", status_message=str(e))
                 raise
             finally:
-                # end() must run in finally: when the consumer stops early
-                # (e.g. the Anthropic translator breaks on finish_reason and
-                # closes this generator via aclose), the try-body's end() is
-                # never reached. OTel does not export unended spans, so without
-                # this the streaming trace is silently lost.
+                # Record output BEFORE end(). Must live in finally: the Anthropic
+                # shim's translator breaks on finish_reason and aclose()s this
+                # generator, throwing GeneratorExit into the yield above. That
+                # exits the async-for immediately and skips any post-loop code
+                # (GeneratorExit inherits from BaseException, not Exception, so
+                # the except above does not catch it). Computing output after the
+                # loop therefore never ran under real consumption — every native
+                # streaming trace recorded output=NULL in Langfuse even though
+                # the SSE delivered the content. collected_* are populated
+                # incrementally as each chunk is yielded, so by teardown they hold
+                # the full text. When the model emitted only reasoning and we did
+                # not fold it into content, surface the reasoning text instead.
+                output = "".join(collected_content)
+                if not output and collected_reasoning and not reasoning_as_content:
+                    output = "".join(collected_reasoning)
+                generation.update(output=output)
                 generation.end()
                 _schedule_flush(lf)
             return
@@ -1053,14 +1056,18 @@ class TracingService:
 
             yield "data: [DONE]\n\n"
 
-            generation.update(output="".join(collected_content))
-
         except Exception as e:
             generation.update(level="ERROR", status_message=str(e))
             raise
         finally:
-            # See native-stream path: end() in finally so early-closing
-            # consumers don't leave the span unended (and thus unexported).
+            # Record output BEFORE end(), in finally. See the native-stream path
+            # for the full rationale: reasoning-aware clients (the Anthropic
+            # shim's translator) break on finish_reason and aclose() this
+            # generator, throwing GeneratorExit into the yield — which skips any
+            # post-loop update (GeneratorExit is BaseException, not caught by the
+            # except above). Without this, OpenAI-compat streaming traces would
+            # record output=NULL whenever the consumer closed early.
+            generation.update(output="".join(collected_content))
             generation.end()
             _schedule_flush(lf)
 
