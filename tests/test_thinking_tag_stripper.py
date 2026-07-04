@@ -127,6 +127,19 @@ def test_streaming_by_char_matches_batch():
     assert "That's the approach." in out
 
 
+def test_truncated_closer_dropped_at_flush():
+    """Model started '</...' but hit max_tokens before finishing the closer.
+    Mid-stream it's held back; at flush the incomplete closer must be dropped,
+    not emitted as a stray '</' artifact. (Observed live on opus.)"""
+    s = _ThinkingTagStripper()
+    out = []
+    out.append(s.feed("<plan>refactor step one: extract helpers</"))  # truncated closer
+    out.append(s.flush())
+    result = "".join(out)
+    assert result == "refactor step one: extract helpers"
+    assert "</" not in result
+
+
 def test_unterminated_thinking_block_dropped_at_flush():
     """An opener with no closer before stream-end is dropped (muted at flush)."""
     s = _ThinkingTagStripper()

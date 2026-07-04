@@ -611,7 +611,7 @@ class _ThinkingTagStripper:
         self._mode = "normal"
         self._tag = ""
         if mode == "normal":
-            return buf
+            return _drop_trailing_partial_closer(buf)
         if mode == "mute":
             # A terminal (possibly malformed, no '>') closer lets post-block
             # content through; an unterminated block is dropped entirely.
@@ -622,8 +622,29 @@ class _ThinkingTagStripper:
         # trailing post-plan text is itself stripped (may contain more tags).
         m = _CLOSE_RES[tag].search(buf)
         if m:
-            return buf[: m.start()] + _strip_thinking_tags(buf[m.end() :])
-        return buf  # plan never closed — keep its content
+            return _drop_trailing_partial_closer(
+                buf[: m.start()] + _strip_thinking_tags(buf[m.end() :])
+            )
+        return _drop_trailing_partial_closer(buf)  # plan never closed — keep content
+
+
+def _drop_trailing_partial_closer(text: str) -> str:
+    """At end-of-stream, drop a trailing fragment that's a truncated closer.
+
+    If the model started a closer ("</plan") but hit max_tokens before finishing
+    it, the held-back fragment reaches flush as e.g. "</" or "</pl". Mid-stream
+    we hold it (can't know the ">" isn't coming); at flush the stream is
+    definitely over, so a trailing "</tag-prefix" is an incomplete closer — drop
+    it. Requires at least "</" so a lone "<" in content is untouched.
+    """
+    lower = text.lower()
+    best = 0
+    for t in _ALL_TAGS:
+        stem = "</" + t
+        for k in range(2, len(stem) + 1):
+            if lower.endswith(stem[:k]):
+                best = max(best, k)
+    return text[: len(text) - best] if best else text
 
 
 def _strip_thinking_tags(text: str) -> str:
