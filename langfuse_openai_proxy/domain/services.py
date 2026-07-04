@@ -1324,10 +1324,11 @@ class TracingService:
             collected_reasoning = []
             collected_tool_calls: dict = {}
             captured_usage: dict | None = None
+            native_gen = self._ollama_native_stream(
+                request, reasoning_as_content=reasoning_as_content
+            )
             try:
-                async for sse_chunk in self._ollama_native_stream(
-                    request, reasoning_as_content=reasoning_as_content
-                ):
+                async for sse_chunk in native_gen:
                     yield sse_chunk
                     # Pull the delta text back out for tracing. Format matches
                     # what _ollama_native_stream emits (content and/or reasoning,
@@ -1352,19 +1353,25 @@ class TracingService:
                 generation.update(level="ERROR", status_message=str(e))
                 raise
             finally:
-                # Record output BEFORE end(). Must live in finally: the Anthropic
-                # shim's translator breaks on finish_reason and aclose()s this
-                # generator, throwing GeneratorExit into the yield above. That
-                # exits the async-for immediately and skips any post-loop code
-                # (GeneratorExit inherits from BaseException, not Exception, so
-                # the except above does not catch it). Computing output after the
-                # loop therefore never ran under real consumption — every native
-                # streaming trace recorded output=NULL in Langfuse even though
-                # the SSE delivered the content. collected_* are populated
-                # incrementally as each chunk is yielded, so by teardown they hold
-                # the full text. Tool calls are appended so tool-call turns
-                # aren't recorded as empty; when the model emitted only reasoning
-                # and we didn't fold it, surface the reasoning text instead.
+                # The shim's translator breaks on finish_reason and aclose()s
+                # this generator, throwing GeneratorExit into the yield above
+                # (BaseException, so the except above doesn't catch it; only
+                # this finally runs). The terminal usage chunk is emitted AFTER
+                # the finish chunk, so the consumer never reads it — drain the
+                # upstream here so the trace still records real token usage.
+                # collected_* are populated incrementally as each chunk is
+                # yielded, so they hold the full text by teardown.
+                if captured_usage is None:
+                    with contextlib.suppress(Exception):
+                        async for extra in native_gen:
+                            if extra.startswith("data: ") and extra != "data: [DONE]\n\n":
+                                try:
+                                    p = json.loads(extra[6:])
+                                except json.JSONDecodeError:
+                                    p = None
+                                if isinstance(p, dict) and p.get("usage"):
+                                    captured_usage = p["usage"]
+                                    break
                 output = _trace_output("".join(collected_content), collected_tool_calls)
                 if not output and collected_reasoning and not reasoning_as_content:
                     output = "".join(collected_reasoning)
@@ -1483,6 +1490,18 @@ class TracingService:
             # except above). Without this, OpenAI-compat streaming traces would
             # record output=NULL whenever the consumer closed early. Tool calls
             # are appended via _trace_output so tool-call turns aren't empty.
+            #
+            # The terminal usage chunk (stream_options.include_usage) arrives
+            # AFTER finish_reason, so the consumer never reads it — drain the
+            # upstream here so the trace records real token usage. Suppress: if
+            # the connection is already gone, usage simply stays unset.
+            if captured_usage is None:
+                with contextlib.suppress(Exception):
+                    async for extra_chunk in stream:
+                        d = json.loads(extra_chunk.model_dump_json())
+                        if d.get("usage"):
+                            captured_usage = d["usage"]
+                            break
             output = _trace_output("".join(collected_content), collected_tool_calls)
             update_kwargs: dict = {"output": output}
             if captured_usage:
