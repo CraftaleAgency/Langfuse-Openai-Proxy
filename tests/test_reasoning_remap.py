@@ -119,6 +119,7 @@ def _make_service(reasoning_as_content: bool, chunks):
         upstream_base_url="http://upstream/v1",
         upstream_api_key="",
         reasoning_as_content=reasoning_as_content,
+        strip_thinking_tags=False,
     )
 
 

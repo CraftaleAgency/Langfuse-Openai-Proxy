@@ -30,4 +30,5 @@ def get_tracing_service(settings: Settings = Depends(get_settings)) -> TracingSe
         reasoning_as_content=settings.reasoning_as_content,
         max_tokens_floor=settings.max_tokens_floor,
         chat_think_off=settings.chat_think_off,
+        strip_thinking_tags=settings.strip_thinking_tags,
     )

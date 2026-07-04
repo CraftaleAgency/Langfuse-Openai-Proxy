@@ -81,6 +81,17 @@ class Settings:
         "yes",
         "on",
     )
+    # Strip inline scaffolding tags (<thinking>/<analysis>/<reasoning>/<plan>/…)
+    # that some finetunes emit into streamed content. The thinking-style blocks
+    # are removed entirely; <plan> is unwrapped (tags dropped, text kept).
+    # Default ON — the tags are noise for every client; set STRIP_THINKING_TAGS
+    # =false to pass content through verbatim.
+    strip_thinking_tags: bool = os.environ.get("STRIP_THINKING_TAGS", "true").lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
     # Anthropic /v1/messages shim. When True, the proxy mounts the
     # /v1/messages, /v1/messages/count_tokens, /v1/messages/{id}, and
     # /v1/models endpoints that emit Anthropic-shape responses. This is

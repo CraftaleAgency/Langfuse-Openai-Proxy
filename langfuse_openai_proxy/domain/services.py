@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -318,10 +319,12 @@ def _ollama_native_messages(messages: list) -> list:
     return out
 
 
-def _ollama_native_to_openai(model: str, resp: dict) -> dict:
+def _ollama_native_to_openai(model: str, resp: dict, strip_thinking_tags: bool = True) -> dict:
     """Translate an Ollama /api/chat response to OpenAI chat-completion shape."""
     msg = resp.get("message", {}) or {}
     content = msg.get("content", "") or ""
+    if strip_thinking_tags and content:
+        content = _strip_thinking_tags(content)
     reasoning = msg.get("reasoning", "") or ""
     tool_calls = msg.get("tool_calls") or []
     finish = "stop"
@@ -480,6 +483,155 @@ def _schedule_flush(lf) -> None:
     task.add_done_callback(_background_flushes.discard)
 
 
+# --- inline scaffolding-tag stripping -------------------------------------- #
+# Some local finetunes (gemma-composer "fable5", DeepSeek-style) wrap their
+# streamed *content* in scaffolding tags — <thinking>…</thinking>,
+# <analysis>…</analysis>, <reasoning>…</reasoning>, <think>…</think> — and
+# sometimes wrap the actual deliverable in <plan>…</plan>. The thinking-style
+# blocks are the model mumbling (the real reasoning already rides
+# delta.reasoning for reasoning-aware clients); <plan> is the deliverable.
+# These land in `content` (not `reasoning`) and get streamed token-by-token,
+# so a tag can be split across many chunks — hence a stateful stripper rather
+# than a per-chunk regex.
+_BLOCK_TAGS = ("thinking", "analysis", "reasoning", "think", "reflection")
+_UNWRAP_TAGS = ("plan",)
+_ALL_TAGS = _BLOCK_TAGS + _UNWRAP_TAGS
+_OPEN_RE = re.compile(r"<(?P<tag>" + "|".join(_ALL_TAGS) + r")\b[^>]*>", re.IGNORECASE)
+# Per-tag closer: tolerate a missing ">" (observed: gemma emits "</thinking"
+# with no closing chevron) and any trailing whitespace.
+_CLOSE_RES = {t: re.compile(r"</" + t + r"\s*>?", re.IGNORECASE) for t in _ALL_TAGS}
+# Longest opener/closer we might hold back while a tag forms across chunks.
+_TAG_LOOKBACK = 16
+
+
+def _partial_tag_len(buf: str) -> int:
+    """Length of a trailing fragment that could be a forming tag, to hold back.
+
+    Returns the longest suffix of ``buf`` that is a prefix of a known opener
+    (``<tag``) or closer (``</tag``). 0 when the tail can't be a tag — so plain
+    text passes through unbuffered (zero latency, and nothing lost if the
+    consumer tears the generator down early before flush()).
+    """
+    lower = buf.lower()
+    best = 0
+    for t in _ALL_TAGS:
+        for stem in ("<" + t, "</" + t):
+            for k in range(1, len(stem) + 1):
+                if lower.endswith(stem[:k]):
+                    best = max(best, k)
+    return best
+
+
+class _ThinkingTagStripper:
+    """Stateful streaming stripper for inline model scaffolding tags.
+
+    feed() each content chunk; it returns the safe-to-emit text (possibly ""),
+    holding a small tail in case a tag boundary is split across chunks. Call
+    flush() at end-of-stream to release any retained tail.
+
+    - <thinking>/<analysis>/<reasoning>/<think>/<reflection>: removed entirely
+      (tags + inner text — scaffolding).
+    - <plan>: unwrapped — tags removed, inner text preserved (it's the
+      deliverable).
+    """
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._mode = "normal"  # "normal" | "mute" | "unwrap"
+        self._tag = ""
+
+    def _find_close(self, terminal: bool = False):
+        """A committable closer match, or None.
+
+        The closer tolerates a missing ``>`` (gemma emits ``</thinking`` with no
+        chevron). But in *streaming* we must not commit a no-``>`` closer that
+        ends exactly at the buffer tip — the ``>`` may still arrive in the next
+        chunk (would leak as content). So mid-stream, a no-``>`` closer is only
+        committed when a character follows it (proving no ``>`` is coming). At
+        flush (``terminal``), buffer-end is a genuine end, so accept it.
+        """
+        m = _CLOSE_RES[self._tag].search(self._buf)
+        if m is None:
+            return None
+        if ">" in m.group(0) or m.end() < len(self._buf) or terminal:
+            return m
+        return None
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._buf += chunk
+        out: list[str] = []
+        while True:
+            if self._mode == "mute":
+                close = self._find_close()
+                if close:
+                    # Discard everything through the closer (incl. its trailing
+                    # whitespace, eaten by \s* in the regex).
+                    self._buf = self._buf[close.end() :]
+                    self._mode = "normal"
+                    self._tag = ""
+                    continue
+                # Closer not yet committable; keep only a tail in case it's split.
+                if len(self._buf) > _TAG_LOOKBACK:
+                    self._buf = self._buf[-_TAG_LOOKBACK:]
+                return "".join(out)
+            # normal or unwrap: scan for the relevant boundary.
+            match = _OPEN_RE.search(self._buf) if self._mode == "normal" else self._find_close()
+            if match:
+                out.append(self._buf[: match.start()])
+                self._buf = self._buf[match.end() :]
+                if self._mode == "normal":
+                    self._tag = match.group("tag").lower()
+                    self._mode = "mute" if self._tag in _BLOCK_TAGS else "unwrap"
+                else:
+                    self._mode = "normal"
+                    self._tag = ""
+                continue
+            # No boundary in view. Emit everything except a trailing fragment
+            # that could be a forming opener/closer (hold it so a tag split
+            # across chunks isn't partially emitted). Plain text with no
+            # trailing "<tag…" prefix passes through immediately — zero latency,
+            # and nothing is lost if the consumer tears the stream down early.
+            hold = _partial_tag_len(self._buf)
+            if hold:
+                cut = len(self._buf) - hold
+                out.append(self._buf[:cut])
+                self._buf = self._buf[cut:]
+            else:
+                out.append(self._buf)
+                self._buf = ""
+            return "".join(out)
+
+    def flush(self) -> str:
+        buf = self._buf
+        mode = self._mode
+        tag = self._tag
+        self._buf = ""
+        self._mode = "normal"
+        self._tag = ""
+        if mode == "normal":
+            return buf
+        if mode == "mute":
+            # A terminal (possibly malformed, no '>') closer lets post-block
+            # content through; an unterminated block is dropped entirely.
+            m = _CLOSE_RES[tag].search(buf)
+            tail = buf[m.end() :] if m else ""
+            return _strip_thinking_tags(tail)
+        # unwrap: emit the plan content, stripping any terminal closer; any
+        # trailing post-plan text is itself stripped (may contain more tags).
+        m = _CLOSE_RES[tag].search(buf)
+        if m:
+            return buf[: m.start()] + _strip_thinking_tags(buf[m.end() :])
+        return buf  # plan never closed — keep its content
+
+
+def _strip_thinking_tags(text: str) -> str:
+    """Non-streaming form: strip scaffolding tags from complete text."""
+    s = _ThinkingTagStripper()
+    return s.feed(text) + s.flush()
+
+
 class TracingService:
     """Orchestrates LLM calls with Langfuse tracing.
 
@@ -496,6 +648,7 @@ class TracingService:
         reasoning_as_content: bool = False,
         max_tokens_floor: int | None = None,
         chat_think_off: bool = False,
+        strip_thinking_tags: bool = True,
     ):
         self._create_langfuse = langfuse_client_factory
         self._openai = openai_client
@@ -512,6 +665,10 @@ class TracingService:
         # When True, chat requests with no explicit `think` default to think=False
         # (routed via native /api/chat) for concise output. See Settings.chat_think_off.
         self._chat_think_off = chat_think_off
+        # When True, strip inline scaffolding tags (<thinking>/<analysis>/
+        # <reasoning>/<plan> etc.) that some finetunes emit into `content`.
+        # See _ThinkingTagStripper.
+        self._strip_thinking_tags = strip_thinking_tags
 
     async def chat_completion(
         self,
@@ -625,6 +782,12 @@ class TracingService:
                         # set hands reasoning-aware clients the same text twice.
                         message["reasoning"] = ""
 
+        if self._strip_thinking_tags:
+            for choice in data.get("choices", []):
+                message = choice.get("message")
+                if isinstance(message, dict) and message.get("content"):
+                    message["content"] = _strip_thinking_tags(message["content"])
+
         return data
 
     async def _ollama_native_chat(self, request: ChatRequest, non_stream: bool = True) -> dict:
@@ -696,7 +859,9 @@ class TracingService:
                 raise UpstreamError("Ollama native endpoint unreachable") from e
 
         payload = resp.json()
-        return _ollama_native_to_openai(request.model, payload)
+        return _ollama_native_to_openai(
+            request.model, payload, strip_thinking_tags=self._strip_thinking_tags
+        )
 
     async def _ollama_native_stream(
         self,
@@ -723,6 +888,11 @@ class TracingService:
         completion_id = f"chatcmpl-ollama-{int(time.time() * 1000)}"
 
         try:
+            # Strip inline scaffolding tags (<thinking>/<analysis>/<plan>/…) the
+            # finetune emits into content. Instantiated once per generator so the
+            # state machine spans all chunks; flushed before [DONE]. A transient
+            # grammar-400 retries before any content is consumed, so state is clean.
+            tag_stripper = _ThinkingTagStripper() if self._strip_thinking_tags else None
             # Open the stream, retrying Ollama's intermittent grammar-cache 400
             # (see _is_transient_grammar_400). The retry runs before any byte is
             # yielded, so it's transparent — StreamingResponse has already
@@ -797,6 +967,8 @@ class TracingService:
                         tool_calls = msg.get("tool_calls") or []
                         if not content and reasoning and reasoning_as_content:
                             content = reasoning
+                        if tag_stripper is not None and content:
+                            content = tag_stripper.feed(content)
 
                         finish = None
                         if chunk.get("done"):
@@ -915,6 +1087,25 @@ class TracingService:
             )
             return
 
+        # Release any content the stripper held back (a tag boundary forming at
+        # stream end, or trailing <plan> text) before the terminal [DONE].
+        if tag_stripper is not None:
+            tail = tag_stripper.flush()
+            if tail:
+                yield (
+                    "data: "
+                    + json.dumps(
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": request.model,
+                            "choices": [{"index": 0, "delta": {"content": tail}}],
+                        }
+                    )
+                    + "\n\n"
+                )
+
         yield "data: [DONE]\n\n"
 
     async def stream_chat_completion(
@@ -1022,6 +1213,7 @@ class TracingService:
                 stream=True,
                 extra_body=kwargs,
             )
+            tag_stripper = _ThinkingTagStripper() if self._strip_thinking_tags else None
 
             async for chunk in stream:
                 data = json.loads(chunk.model_dump_json())
@@ -1045,14 +1237,42 @@ class TracingService:
                             # is for content-only clients; once we've copied it
                             # over, the reasoning stream must go silent.
                             delta["reasoning"] = ""
-                            # Reflect the remapped text in tracing too.
-                            collected_content.append(reasoning)
+
+                # Strip inline scaffolding tags (<thinking>/<plan>/…) from
+                # content deltas and collect the (stripped) text for tracing.
+                if data.get("choices"):
+                    for choice in data["choices"]:
+                        delta = choice.get("delta")
+                        if not isinstance(delta, dict):
+                            continue
+                        c = delta.get("content")
+                        if not c:
+                            continue
+                        if tag_stripper is not None:
+                            c = tag_stripper.feed(c)
+                            if c:
+                                delta["content"] = c
+                            else:
+                                # Held back or inside a muted block — drop the
+                                # content key rather than emit an empty one.
+                                delta.pop("content", None)
+                        collected_content.append(c or "")
 
                 yield f"data: {json.dumps(data)}\n\n"
 
-                # Collect content for tracing (native content, not already captured above)
-                if chunk.choices and chunk.choices[0].delta.content:
-                    collected_content.append(chunk.choices[0].delta.content)
+            # Release any content the stripper held back before terminating.
+            if tag_stripper is not None:
+                tail = tag_stripper.flush()
+                if tail:
+                    tail_data = {
+                        "id": "chatcmpl-strip",
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": request.model,
+                        "choices": [{"index": 0, "delta": {"content": tail}}],
+                    }
+                    collected_content.append(tail)
+                    yield f"data: {json.dumps(tail_data)}\n\n"
 
             yield "data: [DONE]\n\n"
 

@@ -104,6 +104,7 @@ def _make_service_with_recording() -> tuple[services.TracingService, list[_RecGe
         upstream_base_url="http://ollama:11434/v1",
         upstream_api_key="",
         reasoning_as_content=False,
+        strip_thinking_tags=False,
     )
     return service, recorders
 

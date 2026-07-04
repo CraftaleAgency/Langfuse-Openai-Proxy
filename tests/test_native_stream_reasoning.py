@@ -96,6 +96,7 @@ def _make_service(reasoning_as_content: bool) -> services.TracingService:
         upstream_base_url="http://ollama:11434/v1",
         upstream_api_key="",
         reasoning_as_content=reasoning_as_content,
+        strip_thinking_tags=False,
     )
 
 
