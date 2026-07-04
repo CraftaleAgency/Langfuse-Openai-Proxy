@@ -711,6 +711,47 @@ def _strip_thinking_tags(text: str) -> str:
     return s.feed(text) + s.flush()
 
 
+def _accumulate_tool_call(store: dict, delta_tc: list) -> None:
+    """Merge a streaming ``delta.tool_calls`` (OpenAI indexed shape) into store.
+
+    Tool calls arrive across many chunks: the first carries ``function.name``
+    (and an empty/partial ``arguments``), subsequent ones carry argument
+    fragments. Accumulate per ``index`` so the trace can reconstruct the full
+    call. Also tolerates already-complete tool_calls (native non-streamed).
+    """
+    for tc in delta_tc or []:
+        if not isinstance(tc, dict):
+            continue
+        idx = tc.get("index", 0)
+        slot = store.setdefault(idx, {"name": "", "arguments": ""})
+        fn = tc.get("function") or {}
+        if fn.get("name"):
+            slot["name"] = fn["name"]
+        if fn.get("arguments"):
+            slot["arguments"] += fn["arguments"]
+
+
+def _trace_output(content: str, tool_calls: dict) -> str:
+    """Build the Langfuse trace ``output``: text content plus a readable
+    summary of any tool calls.
+
+    Tool-call turns have no text content (the call IS the deliverable), so
+    without this they record as empty in Langfuse even though the model
+    produced a perfectly good tool call. Append one ``[tool_call: name(args)]``
+    line per call so the trace shows what actually happened.
+    """
+    parts = [content] if content else []
+    for idx in sorted(tool_calls):
+        tc = tool_calls[idx]
+        name = tc.get("name") or "?"
+        args = tc.get("arguments", "")
+        if isinstance(args, str) and args:
+            with contextlib.suppress(json.JSONDecodeError, ValueError):
+                args = json.dumps(json.loads(args))  # normalize; keep raw on failure
+        parts.append(f"[tool_call: {name}({args})]")
+    return "\n".join(parts)
+
+
 class TracingService:
     """Orchestrates LLM calls with Langfuse tracing.
 
@@ -804,8 +845,16 @@ class TracingService:
         if _wants_ollama_native(request.extra_params):
             try:
                 data = await self._ollama_native_chat(request, non_stream=True)
+                _msg = data.get("choices", [{}])[0].get("message") or {}
+                _tcs = {
+                    i: {
+                        "name": (tc.get("function") or {}).get("name", ""),
+                        "arguments": (tc.get("function") or {}).get("arguments", ""),
+                    }
+                    for i, tc in enumerate(_msg.get("tool_calls") or [])
+                }
                 generation.update(
-                    output=(data.get("choices", [{}])[0].get("message") or {}).get("content", ""),
+                    output=_trace_output(_msg.get("content", "") or "", _tcs),
                     usage_details={
                         "input_tokens": data.get("usage", {}).get("prompt_tokens", 0),
                         "output_tokens": data.get("usage", {}).get("completion_tokens", 0),
@@ -830,8 +879,13 @@ class TracingService:
                 extra_body=kwargs,
             )
 
+            _msg = response.choices[0].message
+            _tcs = {
+                i: {"name": tc.function.name, "arguments": tc.function.arguments or ""}
+                for i, tc in enumerate(_msg.tool_calls or [])
+            }
             generation.update(
-                output=response.choices[0].message.content,
+                output=_trace_output(_msg.content or "", _tcs),
                 usage_details={
                     "input_tokens": response.usage.prompt_tokens if response.usage else 0,
                     "output_tokens": response.usage.completion_tokens if response.usage else 0,
@@ -972,6 +1026,11 @@ class TracingService:
             # state machine spans all chunks; flushed before [DONE]. A transient
             # grammar-400 retries before any content is consumed, so state is clean.
             tag_stripper = _ThinkingTagStripper() if self._strip_thinking_tags else None
+            # Ollama reports token usage on the terminal ``done`` line
+            # (prompt_eval_count / eval_count). Capture it here so we can emit
+            # an OpenAI-shaped usage chunk before [DONE] — lets the trace record
+            # real token counts instead of zeros.
+            native_usage: dict | None = None
             # Open the stream, retrying Ollama's intermittent grammar-cache 400
             # (see _is_transient_grammar_400). The retry runs before any byte is
             # yielded, so it's transparent — StreamingResponse has already
@@ -1058,6 +1117,10 @@ class TracingService:
                                 finish = "tool_calls"
                             else:
                                 finish = "stop"
+                            native_usage = {
+                                "prompt_tokens": chunk.get("prompt_eval_count") or 0,
+                                "completion_tokens": chunk.get("eval_count") or 0,
+                            }
 
                         # Tool calls: Ollama emits them on message.tool_calls with
                         # empty content. Translate to OpenAI delta.tool_calls so the
@@ -1185,6 +1248,26 @@ class TracingService:
                     + "\n\n"
                 )
 
+        # Emit a terminal OpenAI-shaped usage chunk so downstream (the trace
+        # collector in stream_chat_completion) can record real token counts.
+        # Mirrors OpenAI's stream_options.include_usage final chunk: choices=[]
+        # + usage. Without it, native streaming traces show 0 tokens.
+        if native_usage:
+            yield (
+                "data: "
+                + json.dumps(
+                    {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": request.model,
+                        "choices": [],
+                        "usage": native_usage,
+                    }
+                )
+                + "\n\n"
+            )
+
         yield "data: [DONE]\n\n"
 
     async def stream_chat_completion(
@@ -1239,25 +1322,32 @@ class TracingService:
         if _wants_ollama_native(request.extra_params):
             collected_content = []
             collected_reasoning = []
+            collected_tool_calls: dict = {}
+            captured_usage: dict | None = None
             try:
                 async for sse_chunk in self._ollama_native_stream(
                     request, reasoning_as_content=reasoning_as_content
                 ):
                     yield sse_chunk
                     # Pull the delta text back out for tracing. Format matches
-                    # what _ollama_native_stream emits (content and/or reasoning).
+                    # what _ollama_native_stream emits (content and/or reasoning,
+                    # plus a terminal choices=[] usage chunk).
                     if sse_chunk.startswith("data: ") and sse_chunk != "data: [DONE]\n\n":
                         try:
                             payload = json.loads(sse_chunk[6:])
-                            choices = payload.get("choices") or []
-                            if choices:
-                                delta = choices[0].get("delta") or {}
+                        except json.JSONDecodeError:
+                            payload = None
+                        if isinstance(payload, dict):
+                            if payload.get("usage"):
+                                captured_usage = payload["usage"]
+                            for choice in payload.get("choices") or []:
+                                delta = choice.get("delta") or {}
                                 if delta.get("content"):
                                     collected_content.append(delta["content"])
                                 if delta.get("reasoning"):
                                     collected_reasoning.append(delta["reasoning"])
-                        except json.JSONDecodeError:
-                            pass
+                                if delta.get("tool_calls"):
+                                    _accumulate_tool_call(collected_tool_calls, delta["tool_calls"])
             except Exception as e:
                 generation.update(level="ERROR", status_message=str(e))
                 raise
@@ -1272,20 +1362,35 @@ class TracingService:
                 # streaming trace recorded output=NULL in Langfuse even though
                 # the SSE delivered the content. collected_* are populated
                 # incrementally as each chunk is yielded, so by teardown they hold
-                # the full text. When the model emitted only reasoning and we did
-                # not fold it into content, surface the reasoning text instead.
-                output = "".join(collected_content)
+                # the full text. Tool calls are appended so tool-call turns
+                # aren't recorded as empty; when the model emitted only reasoning
+                # and we didn't fold it, surface the reasoning text instead.
+                output = _trace_output("".join(collected_content), collected_tool_calls)
                 if not output and collected_reasoning and not reasoning_as_content:
                     output = "".join(collected_reasoning)
-                generation.update(output=output)
+                update_kwargs: dict = {"output": output}
+                if captured_usage:
+                    update_kwargs["usage_details"] = {
+                        "input_tokens": captured_usage.get("prompt_tokens", 0),
+                        "output_tokens": captured_usage.get("completion_tokens", 0),
+                    }
+                generation.update(**update_kwargs)
                 generation.end()
                 _schedule_flush(lf)
             return
 
         collected_content = []
+        collected_tool_calls: dict = {}
+        captured_usage: dict | None = None
 
         try:
-            kwargs = request.extra_params or {}
+            kwargs = dict(request.extra_params or {})
+            # Ask Ollama for a terminal usage chunk (choices=[] + usage) so the
+            # trace records real token counts instead of zeros. Mirrors what the
+            # native /api/chat path emits from prompt_eval_count/eval_count.
+            so = dict(kwargs.get("stream_options") or {})
+            so.setdefault("include_usage", True)
+            kwargs["stream_options"] = so
             stream = await self._openai.chat.completions.create(
                 model=request.model,
                 messages=request.messages,
@@ -1316,6 +1421,17 @@ class TracingService:
                             # is for content-only clients; once we've copied it
                             # over, the reasoning stream must go silent.
                             delta["reasoning"] = ""
+
+                # Capture usage (terminal chunk) and streaming tool_calls so the
+                # trace can record real token counts and show what tool was
+                # called (tool-call turns have no text content of their own).
+                if data.get("usage"):
+                    captured_usage = data["usage"]
+                if data.get("choices"):
+                    for choice in data["choices"]:
+                        delta = choice.get("delta")
+                        if isinstance(delta, dict) and delta.get("tool_calls"):
+                            _accumulate_tool_call(collected_tool_calls, delta["tool_calls"])
 
                 # Strip inline scaffolding tags (<thinking>/<plan>/…) from
                 # content deltas and collect the (stripped) text for tracing.
@@ -1365,8 +1481,16 @@ class TracingService:
             # generator, throwing GeneratorExit into the yield — which skips any
             # post-loop update (GeneratorExit is BaseException, not caught by the
             # except above). Without this, OpenAI-compat streaming traces would
-            # record output=NULL whenever the consumer closed early.
-            generation.update(output="".join(collected_content))
+            # record output=NULL whenever the consumer closed early. Tool calls
+            # are appended via _trace_output so tool-call turns aren't empty.
+            output = _trace_output("".join(collected_content), collected_tool_calls)
+            update_kwargs: dict = {"output": output}
+            if captured_usage:
+                update_kwargs["usage_details"] = {
+                    "input_tokens": captured_usage.get("prompt_tokens", 0),
+                    "output_tokens": captured_usage.get("completion_tokens", 0),
+                }
+            generation.update(**update_kwargs)
             generation.end()
             _schedule_flush(lf)
 

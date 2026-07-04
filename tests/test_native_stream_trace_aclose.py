@@ -182,6 +182,44 @@ async def test_native_stream_records_reasoning_as_output_when_only_reasoning(mon
     assert output_updates[-1]["output"] == "planning..."
 
 
+@pytest.mark.asyncio
+async def test_native_stream_records_toolcall_and_usage_in_trace(monkeypatch):
+    """A tool-call turn must record the tool call (not empty output) AND the
+    real token usage. Was: output='' and usage_details absent on every
+    streaming call, so tool turns looked empty and tokens read zero."""
+    lines = [
+        _native_line(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "get_weather", "arguments": {"city": "Tokyo"}}}
+                ],
+            }
+        ),
+        _native_line({"role": "assistant", "content": ""}, done=True, done_reason="tool_calls"),
+    ]
+    monkeypatch.setattr(services, "get_http_client", lambda: _FakeHttpStream(lines))
+
+    service, recorders = _make_service_with_recording()
+    # Fully exhaust the generator so the finally (trace flush) runs naturally.
+    [_ async for _ in service.stream_chat_completion(_CREDENTIALS, _request(), "host")]
+
+    rec = recorders[0]
+    outputs = [u.get("output") for u in rec.updates if "output" in u]
+    usages = [u.get("usage_details") for u in rec.updates if "usage_details" in u]
+    # Tool call surfaced in the output (not empty).
+    assert outputs, f"no output recorded. updates: {rec.updates}"
+    assert any("get_weather" in (o or "") and "Tokyo" in (o or "") for o in outputs), (
+        f"tool call missing from trace output: {outputs}"
+    )
+    # Real usage recorded from the native done-line eval counts (5 / 3).
+    assert usages, f"no usage_details recorded. updates: {rec.updates}"
+    assert any(u == {"input_tokens": 5, "output_tokens": 3} for u in usages), (
+        f"usage wrong: {usages}"
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
