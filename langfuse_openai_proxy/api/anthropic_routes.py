@@ -124,6 +124,23 @@ def _resolve_physical_model(anthropic_model: str, settings: Settings) -> str:
     return settings.anthropic_default_model
 
 
+def _wants_thinking(physical_model: str, settings: Settings) -> bool:
+    """Should this physical model get the thinking channel on?
+
+    Gemma finetunes (composer/fable5, gemma4-coder) are trained to emit the
+    <|channel|> thought-then-answer protocol and ramble incoherently if the
+    channel is suppressed — they NEED think on (see [[composer-think-false-was-
+    coherence-killer]]). Everything else (Qwen3 coder14b, qwythos) is concise
+    without it, and Qwen3 with think ON runs away: it fills the whole max_tokens
+    budget with reasoning (observed 10–12 min generations on a trivial turn).
+    So thinking is enabled ONLY for gemma-family physical models, and only when
+    the operator hasn't globally disabled it (ANTHROPIC_SHIM_THINK).
+    """
+    if not settings.anthropic_shim_think:
+        return False
+    return "gemma" in (physical_model or "").lower()
+
+
 async def _gen_openai_chunks(
     sse_iter: AsyncIterator[str],
 ) -> AsyncIterator[dict[str, Any]]:
@@ -189,15 +206,15 @@ async def create_message(
         },
     )
 
-    # Thinking control. Default (ANTHROPIC_SHIM_THINK=false): pin think=false
-    # so TracingService routes through Ollama's native /api/chat, which honors
-    # the flag and produces concise, fast answers. The alternative (/v1) leaves
-    # thinking models to ramble unboundedly — they fill the whole max_tokens
-    # budget with reasoning, yielding empty content, >32K-token responses, and
-    # >120s generation that trips Cloudflare's 524. When thinking IS enabled we
-    # leave `think` unset so the request stays on /v1, whose delta.reasoning the
-    # translator turns into Anthropic thinking blocks.
-    if not settings.anthropic_shim_think:
+    # Thinking control, per physical model. Gemma-family finetunes need the
+    # thinking channel ON or they ramble incoherently; leave `think` unset so
+    # the request stays on /v1, whose delta.reasoning the translator turns into
+    # Anthropic thinking blocks. Every other model (Qwen3 coder14b, qwythos…)
+    # gets think=False so TracingService routes through Ollama's native /api/chat
+    # for concise, fast answers — and crucially to stop Qwen3 running away:
+    # with think on it fills the whole max_tokens budget with reasoning (10–12
+    # minute generations on a trivial turn). See _wants_thinking().
+    if not _wants_thinking(physical_model, settings):
         chat_request.extra_params["think"] = False
 
     service = _build_tracing_service(settings)
