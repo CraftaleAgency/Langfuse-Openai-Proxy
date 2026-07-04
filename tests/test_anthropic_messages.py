@@ -261,6 +261,7 @@ def _make_settings(
     paused: bool = False,
     model_map_raw: str = "",
     default_model: str = "coder14b:latest",
+    shim_think: bool = True,
 ) -> Settings:
     """Construct Settings with the given shim config and env creds."""
     return Settings(
@@ -273,6 +274,7 @@ def _make_settings(
         anthropic_paused=paused,
         anthropic_model_map_raw=model_map_raw,
         anthropic_default_model=default_model,
+        anthropic_shim_think=shim_think,
     )
 
 
@@ -736,6 +738,85 @@ async def test_model_name_mapping_haiku_glob(client_factory):
         )
         assert resp.status_code == 200
         assert captured[0].captured_requests[0].model == "gemma4:12b"
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_gemma_physical_model_gets_think_low_and_num_predict_cap(client_factory):
+    """Gemma-family must get think='low' + a hard num_predict ceiling, NOT the
+    unset→/v1 full-power path (runaway → 524) and NOT think=true (max → runaway).
+    Caller-provided options must win over the max_tokens=32000 Claude Code sends.
+    """
+    settings = _make_settings(
+        model_map_raw="claude-sonnet-*:gemma4-coder:latest,claude-haiku-*:coder14b:latest",
+    )
+    client, captured = client_factory(settings, behavior="text")
+    try:
+        resp = await client.post(
+            "/v1/messages",
+            headers={"x-api-key": SECRET, "content-type": "application/json"},
+            json={
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 32000,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert resp.status_code == 200
+        ep = captured[0].captured_requests[0].extra_params
+        assert ep["think"] == "low"
+        assert ep["options"]["num_predict"] == 6144
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_non_gemma_physical_model_gets_think_false(client_factory):
+    """Qwen3 coder14b with think ON runs away — must be False, and no
+    num_predict cap is injected (the model is concise without thinking)."""
+    settings = _make_settings(
+        model_map_raw="claude-sonnet-*:coder14b:latest",
+    )
+    client, captured = client_factory(settings, behavior="text")
+    try:
+        resp = await client.post(
+            "/v1/messages",
+            headers={"x-api-key": SECRET, "content-type": "application/json"},
+            json={
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 100,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert resp.status_code == 200
+        ep = captured[0].captured_requests[0].extra_params
+        assert ep["think"] is False
+        assert "options" not in ep or "num_predict" not in ep.get("options", {})
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_shim_think_disabled_forces_think_false_even_for_gemma(client_factory):
+    """ANTHROPIC_SHIM_THINK=false is the global kill-switch — gemma gets
+    think=False too (no level string)."""
+    settings = _make_settings(
+        model_map_raw="claude-sonnet-*:gemma4-coder:latest",
+        shim_think=False,
+    )
+    client, captured = client_factory(settings, behavior="text")
+    try:
+        resp = await client.post(
+            "/v1/messages",
+            headers={"x-api-key": SECRET, "content-type": "application/json"},
+            json={
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 100,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert resp.status_code == 200
+        assert captured[0].captured_requests[0].extra_params["think"] is False
     finally:
         await client.aclose()
 

@@ -237,7 +237,10 @@ def _build_ollama_native_body(model: str, messages: list, extra_params: dict) ->
         body["options"] = options
 
     if "think" in extra_params:
-        body["think"] = bool(extra_params["think"])
+        # Pass through raw — Ollama accepts bool OR a level string
+        # ("low"/"medium"/"high"/"max"). bool() here would silently coerce
+        # think="low" back to True (full-power reasoning → runaway).
+        body["think"] = extra_params["think"]
 
     # response_format: {"type": "json_object"} → format: "json"
     rf = extra_params.get("response_format")

@@ -154,9 +154,7 @@ async def test_native_stream_records_output_under_shim_shaped_aclose(monkeypatch
     # Usage chunk is emitted AFTER finish_reason, so the consumer never reads
     # it in the loop — the finally must drain the upstream to capture it.
     usage_updates = [u for u in gen.updates if "usage_details" in u]
-    assert usage_updates, (
-        f"usage never recorded under early aclose. updates were: {gen.updates}"
-    )
+    assert usage_updates, f"usage never recorded under early aclose. updates were: {gen.updates}"
     assert usage_updates[-1]["usage_details"] == {"input_tokens": 5, "output_tokens": 3}
 
 

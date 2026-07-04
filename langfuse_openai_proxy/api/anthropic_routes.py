@@ -206,15 +206,31 @@ async def create_message(
         },
     )
 
-    # Thinking control, per physical model. Gemma-family finetunes need the
-    # thinking channel ON or they ramble incoherently; leave `think` unset so
-    # the request stays on /v1, whose delta.reasoning the translator turns into
-    # Anthropic thinking blocks. Every other model (Qwen3 coder14b, qwythos…)
-    # gets think=False so TracingService routes through Ollama's native /api/chat
-    # for concise, fast answers — and crucially to stop Qwen3 running away:
-    # with think on it fills the whole max_tokens budget with reasoning (10–12
-    # minute generations on a trivial turn). See _wants_thinking().
-    if not _wants_thinking(physical_model, settings):
+    # Thinking control, per physical model.
+    #
+    # Gemma-family finetunes (composer/fable5, gemma4-coder) NEED the thinking
+    # channel ON or they ramble incoherently ([[composer-think-false-was-
+    # coherence-killer]]). But raw `think=true` is effectively `max` and makes
+    # gemma fill the whole max_tokens budget with reasoning — observed 10–12
+    # minute generations on a trivial turn → Cloudflare 524. So we cap gemma at
+    # `think="low"` (Ollama accepts level strings; see [[ollama-think-false-
+    # tools-reasoning]]) AND clamp `options.num_predict` to 6144 as a hard
+    # total-generation ceiling (caller-provided options win in
+    # _build_ollama_native_body, so this overrides the max_tokens=32000 Claude
+    # Code sends). "low" still routes native (/api/chat) so delta.reasoning
+    # becomes Anthropic thinking blocks.
+    #
+    # Every other model (Qwen3 coder14b, qwythos…) gets think=False: concise,
+    # fast answers via native /api/chat, and Qwen3 can't run away. See
+    # _wants_thinking() and docs/anthropic-shim-thinking-edge-cases.md §6.
+    if _wants_thinking(physical_model, settings):
+        chat_request.extra_params["think"] = "low"
+        opts = chat_request.extra_params.get("options")
+        if not isinstance(opts, dict):
+            opts = {}
+            chat_request.extra_params["options"] = opts
+        opts["num_predict"] = 6144
+    else:
         chat_request.extra_params["think"] = False
 
     service = _build_tracing_service(settings)
