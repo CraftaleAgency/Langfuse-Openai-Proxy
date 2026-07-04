@@ -187,3 +187,102 @@ def test_real_captured_opus_output():
     assert "</plan" not in out
     # Original intro kept.
     assert "I’ll check each file" in out
+
+
+# --- gemma4 channel sentinels ---------------------------------------------- #
+# The composer2.5 finetune emits <|channel|> / <|end|> as output-channel
+# markers; Ollama's gemma4 parser leaks them as literal text into content
+# (observed live as "<channel|>I'll update one phrase..."). They are single
+# sentinels, not paired blocks — delete the marker, keep the surrounding text
+# (the visible answer rides after the final-channel marker). Stripping them
+# also stops the markers being fed back into .Response on the next turn,
+# which corrupts the model's view of its own history.
+
+
+def test_channel_marker_live_leak_form():
+    """Exact form from the captured opus transcript: '<channel|>' (one pipe)."""
+    src = "<channel|>I'll update one phrase in the schema line."
+    out = _strip_thinking_tags(src)
+    assert out == "I'll update one phrase in the schema line."
+    assert "<channel" not in out
+
+
+def test_channel_marker_full_pipe_form():
+    src = "lead <|channel|>final answer here"
+    out = _strip_thinking_tags(src)
+    assert out == "lead final answer here"
+    assert "<|channel" not in out
+
+
+def test_end_marker_dropped():
+    src = "the answer<|end|>"
+    assert _strip_thinking_tags(src) == "the answer"
+    src2 = "a<end|>b"
+    assert _strip_thinking_tags(src2) == "ab"
+
+
+def test_channel_marker_between_sentences():
+    src = "First sentence. <|channel|> Second sentence."
+    out = _strip_thinking_tags(src)
+    assert out == "First sentence.  Second sentence."
+    assert "channel" not in out
+
+
+def test_channel_inside_plan_unwrapped():
+    """A channel sentinel inside a <plan> block: drop the marker, keep text."""
+    src = "<plan><|channel|>step one<|end|> step two</plan>"
+    out = _strip_thinking_tags(src)
+    assert "step one" in out
+    assert "step two" in out
+    assert "<|channel" not in out
+    assert "<|end" not in out
+    assert "<plan>" not in out
+
+
+def test_channel_marker_streaming_by_char():
+    """Channel markers split across per-char feed() chunks must be removed."""
+    src = "intro <|channel|>visible answer<|end|>"
+    assert _feed_by_char(src) == "intro visible answer"
+
+
+def test_channel_marker_no_pipes_streaming_by_char():
+    """The no-pipe '<channel>' form, fed char by char."""
+    assert _feed_by_char("a<channel>b") == "ab"
+
+
+def test_truncated_channel_marker_dropped_at_flush():
+    """Model started '<|channel' but hit max_tokens mid-marker. Held mid-stream,
+    then dropped at flush — no stray '<|' artifact."""
+    s = _ThinkingTagStripper()
+    out = []
+    out.append(s.feed("the answer<|chan"))  # truncated sentinel
+    out.append(s.flush())
+    result = "".join(out)
+    assert result == "the answer"
+    assert "<|" not in result
+    assert "<chan" not in result
+
+
+def test_short_channel_prefix_released_as_text_at_flush():
+    """A bare '<c' tail (could be '<code>', not '<channel') is too ambiguous to
+    drop — released as literal text. Only '<|…' or '<chan'+ (>=4) get dropped."""
+    s = _ThinkingTagStripper()
+    out = []
+    out.append(s.feed("text <c"))
+    out.append(s.flush())
+    assert "".join(out) == "text <c"
+
+
+def test_real_captured_channel_leak_transcript():
+    """Reconstructed fragment of the live failing opus turn: a coherent answer
+    preceded by its leaked final-channel marker, plus a trailing <|end|>."""
+    captured = (
+        "<channel|>I'll update one phrase in the middle of the schema line — "
+        "replacing two Supabase schema files with two Supabase schemas "
+        "(public and quiz).<|end|>"
+    )
+    out = _strip_thinking_tags(captured)
+    assert out.startswith("I'll update one phrase")
+    assert "(public and quiz)" in out
+    assert "<channel" not in out
+    assert "<|end" not in out

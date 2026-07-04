@@ -503,14 +503,44 @@ _CLOSE_RES = {t: re.compile(r"</" + t + r"\s*>?", re.IGNORECASE) for t in _ALL_T
 # Longest opener/closer we might hold back while a tag forms across chunks.
 _TAG_LOOKBACK = 16
 
+# Gemma-4 / composer "channel" sentinels. The composer2.5 finetune emits
+# <|channel|> to switch output channels (thought/translation/final) and <|end|>
+# to close one. Ollama's stock gemma4 parser doesn't always intercept these for
+# community finetunes, so they leak as LITERAL text into content (observed live
+# as "<channel|>I'll update one phrase..."). They are single sentinels — not
+# paired open/close blocks — so we delete the marker in place and keep the
+# surrounding text (the visible answer rides after the final-channel marker).
+# Stripping them client-side is half the fix; the other half is that, without
+# this, the leaked markers are fed back into .Response on the next turn and
+# corrupt the model's view of its own conversation history — a likely cause of
+# the multi-turn confabulation (wrong task, fabricated todos).
+_CHANNEL_RE = re.compile(r"<\|?(?:channel|end)\|?>", re.IGNORECASE)
+# All the sentinel shapes we may need to match / hold back: pipes optional on
+# either side, covering "<|channel|>", "<channel|>" (the live leak), "<|end|>",
+# etc. Truncated forms ("<|channel" with no closer) are reached by prefix
+# iteration in _partial_tag_len / _drop_trailing_partial_marker, so they don't
+# need their own entries here.
+_CHANNEL_MARKERS = (
+    "<|channel|>",
+    "<channel|>",
+    "<|channel>",
+    "<channel>",
+    "<|end|>",
+    "<end|>",
+    "<|end>",
+    "<end>",
+)
+
 
 def _partial_tag_len(buf: str) -> int:
-    """Length of a trailing fragment that could be a forming tag, to hold back.
+    """Length of a trailing fragment to hold back because it could be a
+    forming opener/closer tag or channel sentinel.
 
     Returns the longest suffix of ``buf`` that is a prefix of a known opener
-    (``<tag``) or closer (``</tag``). 0 when the tail can't be a tag — so plain
-    text passes through unbuffered (zero latency, and nothing lost if the
-    consumer tears the generator down early before flush()).
+    (``<tag``), closer (``</tag``), or channel/end sentinel. 0 when the tail
+    can't be any of these — so plain text passes through unbuffered (zero
+    latency, and nothing lost if the consumer tears the generator down early
+    before flush()).
     """
     lower = buf.lower()
     best = 0
@@ -519,6 +549,10 @@ def _partial_tag_len(buf: str) -> int:
             for k in range(1, len(stem) + 1):
                 if lower.endswith(stem[:k]):
                     best = max(best, k)
+    for marker in _CHANNEL_MARKERS:
+        for k in range(1, len(marker) + 1):
+            if lower.endswith(marker[:k]):
+                best = max(best, k)
     return best
 
 
@@ -533,6 +567,10 @@ class _ThinkingTagStripper:
       (tags + inner text — scaffolding).
     - <plan>: unwrapped — tags removed, inner text preserved (it's the
       deliverable).
+    - <|channel|>/<channel|>/<|end|>/… (gemma4 composer sentinels): the marker
+      is dropped in place, surrounding text preserved — the visible answer
+      rides after the final-channel marker, and stripping the marker stops it
+      being fed back into .Response on the next turn (which corrupts context).
     """
 
     def __init__(self) -> None:
@@ -576,8 +614,17 @@ class _ThinkingTagStripper:
                 if len(self._buf) > _TAG_LOOKBACK:
                     self._buf = self._buf[-_TAG_LOOKBACK:]
                 return "".join(out)
-            # normal or unwrap: scan for the relevant boundary.
+            # normal or unwrap: scan for the relevant boundary — an opener
+            # (normal) or closer (unwrap) — plus an inline channel sentinel
+            # (deleted in place in either mode; the surrounding text is kept).
             match = _OPEN_RE.search(self._buf) if self._mode == "normal" else self._find_close()
+            chan = _CHANNEL_RE.search(self._buf)
+            if chan is not None and (match is None or chan.start() < match.start()):
+                # Channel sentinel — drop the marker, keep the text around it,
+                # leave mode/tag unchanged.
+                out.append(self._buf[: chan.start()])
+                self._buf = self._buf[chan.end() :]
+                continue
             if match:
                 out.append(self._buf[: match.start()])
                 self._buf = self._buf[match.end() :]
@@ -611,7 +658,7 @@ class _ThinkingTagStripper:
         self._mode = "normal"
         self._tag = ""
         if mode == "normal":
-            return _drop_trailing_partial_closer(buf)
+            return _drop_trailing_partial_marker(buf)
         if mode == "mute":
             # A terminal (possibly malformed, no '>') closer lets post-block
             # content through; an unterminated block is dropped entirely.
@@ -622,20 +669,26 @@ class _ThinkingTagStripper:
         # trailing post-plan text is itself stripped (may contain more tags).
         m = _CLOSE_RES[tag].search(buf)
         if m:
-            return _drop_trailing_partial_closer(
+            return _drop_trailing_partial_marker(
                 buf[: m.start()] + _strip_thinking_tags(buf[m.end() :])
             )
-        return _drop_trailing_partial_closer(buf)  # plan never closed — keep content
+        return _drop_trailing_partial_marker(buf)  # plan never closed — keep content
 
 
-def _drop_trailing_partial_closer(text: str) -> str:
-    """At end-of-stream, drop a trailing fragment that's a truncated closer.
+def _drop_trailing_partial_marker(text: str) -> str:
+    """At end-of-stream, drop a trailing fragment that's a truncated closer or
+    channel sentinel.
 
-    If the model started a closer ("</plan") but hit max_tokens before finishing
-    it, the held-back fragment reaches flush as e.g. "</" or "</pl". Mid-stream
-    we hold it (can't know the ">" isn't coming); at flush the stream is
-    definitely over, so a trailing "</tag-prefix" is an incomplete closer — drop
-    it. Requires at least "</" so a lone "<" in content is untouched.
+    If the model started a closer ("</plan") or a channel sentinel ("<|channel")
+    but hit max_tokens before finishing it, the held-back fragment reaches flush
+    as e.g. "</", "</pl", "<|", or "<|ch". Mid-stream we hold it (can't know the
+    rest isn't coming); at flush the stream is definitely over, so a trailing
+    fragment that's a prefix of a closer or sentinel is an incomplete marker —
+    drop it. For closers, requires at least "</" so a lone "<" is untouched. For
+    channel sentinels, drop a pipe-bearing prefix ("<|", "<|c", …) outright, and
+    a no-pipe prefix only once it's ≥4 chars ("<chan" — confident it's channel,
+    not e.g. "<code"); a short "<c"/"<e" tail is released as literal text since
+    it's too ambiguous to drop.
     """
     lower = text.lower()
     best = 0
@@ -643,6 +696,11 @@ def _drop_trailing_partial_closer(text: str) -> str:
         stem = "</" + t
         for k in range(2, len(stem) + 1):
             if lower.endswith(stem[:k]):
+                best = max(best, k)
+    for marker in _CHANNEL_MARKERS:
+        for k in range(2, len(marker) + 1):
+            prefix = marker[:k]
+            if lower.endswith(prefix) and ("|" in prefix or k >= 4):
                 best = max(best, k)
     return text[: len(text) - best] if best else text
 
