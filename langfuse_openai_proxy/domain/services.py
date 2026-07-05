@@ -772,6 +772,7 @@ class TracingService:
         max_tokens_floor: int | None = None,
         chat_think_off: bool = False,
         strip_thinking_tags: bool = True,
+        max_generation_seconds: float = 90.0,
     ):
         self._create_langfuse = langfuse_client_factory
         self._openai = openai_client
@@ -792,6 +793,12 @@ class TracingService:
         # <reasoning>/<plan> etc.) that some finetunes emit into `content`.
         # See _ThinkingTagStripper.
         self._strip_thinking_tags = strip_thinking_tags
+        # Wall-clock generation guard (Lever G). When a stream runs longer than
+        # this many seconds, we stop iterating the upstream, emit a terminal
+        # finish_reason="length" chunk + [DONE], and log a warning. Default 90
+        # keeps the cloud-domain turn well under Cloudflare's 120s edge read
+        # timeout (cloudflare-524-prompt-eval-ceiling). 0 disables the guard.
+        self._max_generation_seconds = max_generation_seconds
 
     async def chat_completion(
         self,
@@ -1022,6 +1029,14 @@ class TracingService:
 
         created = int(time.time())
         completion_id = f"chatcmpl-ollama-{int(time.time() * 1000)}"
+        # Wall-clock guard start. A thinking model can run away past Ollama's
+        # num_predict if the engine ignores the option, or fill a large cap with
+        # 10+ minutes of reasoning. We abort upstream iteration once
+        # max_generation_seconds elapses, emit a length finish + [DONE] so the
+        # client sees a clean termination, and let the post-loop code run
+        # normally. See Lever G / cloudflare-524-prompt-eval-ceiling.
+        guard_start = time.monotonic()
+        guard_tripped = False
 
         try:
             # Strip inline scaffolding tags (<thinking>/<analysis>/<plan>/…) the
@@ -1095,6 +1110,40 @@ class TracingService:
                         )
                         return
                     async for line in resp.aiter_lines():
+                        # Generation guard: abort upstream iteration if the
+                        # stream has run past max_generation_seconds. Emits a
+                        # synthetic length-finish + [DONE] downstream so the
+                        # client terminates cleanly; collected_* still hold
+                        # whatever was streamed before the trip. Don't raise —
+                        # raising here would skip the post-loop usage emission.
+                        if (
+                            self._max_generation_seconds > 0
+                            and not guard_tripped
+                            and (time.monotonic() - guard_start) > self._max_generation_seconds
+                        ):
+                            guard_tripped = True
+                            logger.warning(
+                                "[ollama] generation guard tripped after %.1fs "
+                                "(max_generation_seconds=%s) | model=%s — emitting length finish",
+                                time.monotonic() - guard_start,
+                                self._max_generation_seconds,
+                                request.model,
+                            )
+                            data = {
+                                "id": completion_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": request.model,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {},
+                                        "finish_reason": "length",
+                                    }
+                                ],
+                            }
+                            yield f"data: {json.dumps(data)}\n\n"
+                            break
                         line = line.strip()
                         if not line:
                             continue
@@ -1408,8 +1457,37 @@ class TracingService:
                 extra_body=kwargs,
             )
             tag_stripper = _ThinkingTagStripper() if self._strip_thinking_tags else None
+            # Generation guard: same lever as the native path (Lever G). Breaks
+            # the upstream iteration and emits a length finish + [DONE] so a
+            # runaway /v1 stream (rare — /v1 ignores think, but a reasoning
+            # model can still ramble on max_tokens=32000) can't hang the client
+            # past max_generation_seconds. See _ollama_native_stream for details.
+            guard_start = time.monotonic()
+            guard_tripped = False
 
             async for chunk in stream:
+                if (
+                    self._max_generation_seconds > 0
+                    and not guard_tripped
+                    and (time.monotonic() - guard_start) > self._max_generation_seconds
+                ):
+                    guard_tripped = True
+                    logger.warning(
+                        "[openai-compat] generation guard tripped after %.1fs "
+                        "(max_generation_seconds=%s) | model=%s — emitting length finish",
+                        time.monotonic() - guard_start,
+                        self._max_generation_seconds,
+                        request.model,
+                    )
+                    length_data = {
+                        "id": "chatcmpl-guard",
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": request.model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+                    }
+                    yield f"data: {json.dumps(length_data)}\n\n"
+                    break
                 data = json.loads(chunk.model_dump_json())
 
                 # Remap reasoning → content for clients that only read `content`.

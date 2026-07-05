@@ -3,8 +3,70 @@
 No framework imports — pure dataclass reading env vars.
 """
 
+import json
 import os
 from dataclasses import dataclass, field
+
+# Default per-physical-model thinking profile table.
+# Keyed by physical-model glob (first match wins, "*" is the fallback).
+#   think           — Ollama /api/chat level: false | "low" | "medium" | "high"
+#                     NEVER raw True (= max → runaway reasoning). The shim always
+#                     sets think explicitly from a profile, removing the
+#                     "unset → /v1 → full-power" footgun.
+#   num_predict     — Hard total-generation ceiling (thinking + answer share it).
+#                     Overrides the max_tokens=32000 Claude Code sends, which
+#                     would let a thinking model generate for 10+ minutes.
+#   reasoning_words — Optional soft system-prompt reasoning budget (Lever D).
+#                     Gemma has no native thinking_budget; an explicit instruction
+#                     is the only soft cap. Honored by gemma, harmless to others.
+# See docs/anthropic-shim-thinking-edge-cases.md §3 for the full rationale.
+_DEFAULT_THINKING_PROFILES: dict[str, dict] = {
+    "*gemma*": {"think": "low", "num_predict": 6144, "reasoning_words": 250},
+    "*composer*fable5*": {
+        "think": "low",
+        "num_predict": 6144,
+        "reasoning_words": 250,
+    },  # explicit, in case the glob above is narrowed later
+    "coder14b:latest": {"think": False, "num_predict": 8192},
+    "qwythos:9b": {"think": False, "num_predict": 4096},
+    "qwen-haiku:4b": {"think": False, "num_predict": 2048},
+    "*": {"think": False, "num_predict": 4096},  # default: safe/concise
+}
+
+
+def _parse_thinking_profiles(raw: str) -> dict[str, dict]:
+    """Parse the `ANTHROPIC_THINKING_PROFILES` env value (JSON) into a dict.
+
+    Accepts the JSON object keyed by physical-model glob. On any parse failure,
+    or when the env var is empty, returns the empty dict — the resolver falls
+    back to the in-code defaults in that case (so a malformed env never breaks
+    the shim; it just loses the operator override).
+    """
+    if not raw or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    # Validate each profile entry minimally; drop malformed ones rather than
+    # failing the whole env. A profile is a dict with at least `think` set.
+    out: dict[str, dict] = {}
+    for glob, profile in parsed.items():
+        if not isinstance(glob, str) or not isinstance(profile, dict):
+            continue
+        if "think" not in profile:
+            continue
+        clean = dict(profile)
+        # Coerce bool-vs-str sanity: think must be bool or one of the level
+        # strings. Reject raw True at parse time so a config typo can't
+        # re-trigger the runaway we built this to prevent.
+        think = clean["think"]
+        if think is True:
+            clean["think"] = "low"  # demote a typo'd true → low
+        out[glob] = clean
+    return out
 
 
 def _parse_anthropic_model_map(raw: str) -> dict[str, str]:
@@ -136,6 +198,19 @@ class Settings:
         "yes",
         "on",
     )
+    # Per-physical-model thinking profile table (Lever A+B+D combined).
+    # JSON keyed by physical-model glob; first match wins, "*" is the fallback.
+    # When the env is empty/malformed, the in-code _DEFAULT_THINKING_PROFILES
+    # table applies. See docs/anthropic-shim-thinking-edge-cases.md §3.
+    # Stored raw; resolved into `thinking_profiles` in __post_init__.
+    anthropic_thinking_profiles_raw: str = os.environ.get("ANTHROPIC_THINKING_PROFILES", "")
+    thinking_profiles: dict[str, dict] = field(default_factory=dict)
+    # Wall-clock generation guard (Lever G). Abort upstream iteration if a
+    # stream runs longer than this many seconds, emitting finish_reason="length"
+    # + [DONE]. Default 90 keeps us comfortably under Cloudflare's 120s edge
+    # read timeout (cloudflare-524-prompt-eval-ceiling) so a runaway thinking
+    # model can't hang the cloud-domain turn.
+    max_generation_seconds: float = float(os.environ.get("MAX_GENERATION_SECONDS", "90") or "90")
 
     def __post_init__(self) -> None:
         # frozen=True blocks normal assignment, so use object.__setattr__.
@@ -144,4 +219,14 @@ class Settings:
                 self,
                 "anthropic_model_map",
                 _parse_anthropic_model_map(self.anthropic_model_map_raw),
+            )
+        # Resolve thinking profiles: operator env wins, else the in-code default.
+        # _parse_thinking_profiles silently drops malformed entries, so a broken
+        # env never breaks the shim — the resolver's "*" default still applies.
+        if not self.thinking_profiles:
+            env_profiles = _parse_thinking_profiles(self.anthropic_thinking_profiles_raw)
+            object.__setattr__(
+                self,
+                "thinking_profiles",
+                env_profiles or _DEFAULT_THINKING_PROFILES,
             )

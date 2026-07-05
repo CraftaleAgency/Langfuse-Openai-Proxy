@@ -11,11 +11,13 @@ single-client route — not multi-tenant like /v1/chat/completions.
 """
 
 import contextlib
+import fnmatch
 import json
 import logging
 import os
 import time
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -103,6 +105,7 @@ def _build_tracing_service(settings: Settings) -> TracingService:
         upstream_api_key=settings.upstream_api_key,
         reasoning_as_content=False,
         max_tokens_floor=None,
+        max_generation_seconds=settings.max_generation_seconds,
     )
 
 
@@ -124,21 +127,173 @@ def _resolve_physical_model(anthropic_model: str, settings: Settings) -> str:
     return settings.anthropic_default_model
 
 
-def _wants_thinking(physical_model: str, settings: Settings) -> bool:
-    """Should this physical model get the thinking channel on?
+@dataclass(frozen=True)
+class ThinkingProfile:
+    """Per-physical-model thinking/budget profile.
 
-    Gemma finetunes (composer/fable5, gemma4-coder) are trained to emit the
-    <|channel|> thought-then-answer protocol and ramble incoherently if the
-    channel is suppressed — they NEED think on (see [[composer-think-false-was-
-    coherence-killer]]). Everything else (Qwen3 coder14b, qwythos) is concise
-    without it, and Qwen3 with think ON runs away: it fills the whole max_tokens
-    budget with reasoning (observed 10–12 min generations on a trivial turn).
-    So thinking is enabled ONLY for gemma-family physical models, and only when
-    the operator hasn't globally disabled it (ANTHROPIC_SHIM_THINK).
+    think           — Ollama level: False | "low" | "medium" | "high". Never raw
+                      True (= max → runaway).
+    num_predict     — Hard total-generation ceiling (overrides max_tokens).
+    reasoning_words — Optional soft system-prompt reasoning budget (Lever D).
+                      None → no instruction injected.
     """
+
+    think: bool | str
+    num_predict: int | None
+    reasoning_words: int | None
+
+
+def _resolve_thinking_profile(physical_model: str, settings: Settings) -> ThinkingProfile:
+    """Glob-match the physical model against the profile table; first match wins.
+
+    Operator env (ANTHROPIC_THINKING_PROFILES) overrides the in-code default
+    table. The "*" key is the safe default fallback. The global kill-switch
+    (ANTHROPIC_SHIM_THINK=false) forces think=False everywhere, ignoring
+    per-profile think values — num_predict still applies as a hard ceiling.
+    """
+    profiles = settings.thinking_profiles
+    name = physical_model or ""
+    matched: dict | None = None
+    # fnmatch is case-insensitive on case-insensitive filesystems; lowercase
+    # both sides for deterministic matching against the model-map globs
+    # (which use the same style as ANTHROPIC_MODEL_MAP).
+    for glob, profile in profiles.items():
+        if glob == "*":
+            continue  # only used if no specific match
+        if fnmatch.fnmatch(name, glob) or fnmatch.fnmatch(name.lower(), glob.lower()):
+            matched = profile
+            break
+    if matched is None:
+        matched = profiles.get("*") or {"think": False, "num_predict": 4096}
+
+    think = matched.get("think", False)
+    num_predict = matched.get("num_predict")
+    reasoning_words = matched.get("reasoning_words")
+
+    # Global kill-switch: ANTHROPIC_SHIM_THINK=false forces think=False
+    # everywhere, ignoring the per-profile think level. num_predict still
+    # applies as a hard ceiling so a runaway can't happen even when the
+    # operator turns thinking off globally.
     if not settings.anthropic_shim_think:
+        think = False
+
+    # Defense-in-depth: never let True (raw max) survive to the wire.
+    if think is True:
+        think = "low"
+
+    return ThinkingProfile(
+        think=think,
+        num_predict=int(num_predict) if num_predict is not None else None,
+        reasoning_words=int(reasoning_words) if reasoning_words is not None else None,
+    )
+
+
+def _apply_thinking_profile(
+    profile: ThinkingProfile,
+    body: dict[str, Any],
+    chat_request: ChatRequest,
+) -> None:
+    """Mutate chat_request.extra_params in place per the resolved profile.
+
+    - `think` is ALWAYS set explicitly (removes the unset→/v1→full-power
+      footgun that caused the gemma runaway). Any explicit think value routes
+      native (/api/chat), so delta.reasoning surfaces as Anthropic thinking
+      blocks.
+    - `options.num_predict` is the hard total-generation cap (Lever B). Caller
+      options win in services._build_ollama_native_body via options.update(),
+      so this overrides the max_tokens=32000 Claude Code sends.
+    - `reasoning_words` (Lever D) is injected as a system-prompt budget
+      instruction. Preserves any existing system message content (appended),
+      and creates a system message if none exists.
+    """
+    chat_request.extra_params["think"] = profile.think
+
+    if profile.num_predict is not None:
+        opts = chat_request.extra_params.get("options")
+        if not isinstance(opts, dict):
+            opts = {}
+            chat_request.extra_params["options"] = opts
+        opts["num_predict"] = profile.num_predict
+
+    if profile.reasoning_words is not None and profile.reasoning_words > 0:
+        budget_line = (
+            f"Keep your internal reasoning under ~{profile.reasoning_words} words; "
+            "answer concisely."
+        )
+        messages = chat_request.messages
+        # Find the system message (OpenAI shape: role == "system"). Anthropic
+        # requests flatten to a single system string in anthropic_to_openai;
+        # only inject once per turn (idempotent guard).
+        for m in messages:
+            if (
+                isinstance(m, dict)
+                and m.get("role") == "system"
+                and isinstance(m.get("content"), str)
+            ):
+                if budget_line not in m["content"]:
+                    m["content"] = (m["content"] + "\n\n" + budget_line).strip()
+                break
+        else:
+            messages.insert(0, {"role": "system", "content": budget_line})
+
+
+def _map_budget_to_think_level(budget_tokens: int) -> bool | str:
+    """Translate an Anthropic thinking.budget_tokens value into an Ollama level.
+
+    Bucketed to the levels Ollama actually exposes (low/medium/high). Anything
+    below the smallest bucket keeps thinking off — a sub-1k budget means the
+    caller explicitly wants little/no reasoning.
+    """
+    if budget_tokens < 1024:
         return False
-    return "gemma" in (physical_model or "").lower()
+    if budget_tokens < 4096:
+        return "low"
+    if budget_tokens < 12000:
+        return "medium"
+    return "high"
+
+
+def _maybe_apply_budget_passthrough(
+    body: dict[str, Any],
+    profile: ThinkingProfile,
+    chat_request: ChatRequest,
+) -> None:
+    """If the incoming Anthropic request has thinking.budget_tokens, honor it.
+
+    Maps the budget to a think-level (overriding the profile's level) and lifts
+    num_predict so the budget + answer headroom both fit under the cap. Falls
+    back to the profile's num_predict when the budget-derived cap would be
+    smaller (defense-in-depth against tiny budgets starving the answer).
+    """
+    thinking = body.get("thinking")
+    if not isinstance(thinking, dict) or thinking.get("type") != "enabled":
+        return
+    budget = thinking.get("budget_tokens")
+    if not isinstance(budget, int) or budget <= 0:
+        return
+
+    level = _map_budget_to_think_level(budget)
+    # Only override profile.think if the budget calls for MORE reasoning than
+    # the profile's default — never let a small budget force thinking ON for a
+    # model whose profile says think=False (e.g. coder14b's profile stays
+    # authoritative; the caller can't accidentally wake a runaway).
+    profile_levels = {"low": 1, "medium": 2, "high": 3}
+    profile_rank = profile_levels.get(profile.think, 0) if isinstance(profile.think, str) else 0
+    level_rank = profile_levels.get(level, 0) if isinstance(level, str) else 0
+    if level_rank > profile_rank:
+        chat_request.extra_params["think"] = level
+
+    # num_predict headroom: budget + 2k answer headroom, but never below the
+    # profile's cap (defense against a tiny budget producing empty content).
+    headroom_cap = budget + 2048
+    final_cap = headroom_cap
+    if profile.num_predict is not None:
+        final_cap = max(headroom_cap, profile.num_predict)
+    opts = chat_request.extra_params.get("options")
+    if not isinstance(opts, dict):
+        opts = {}
+        chat_request.extra_params["options"] = opts
+    opts["num_predict"] = final_cap
 
 
 async def _gen_openai_chunks(
@@ -206,32 +361,30 @@ async def create_message(
         },
     )
 
-    # Thinking control, per physical model.
+    # Thinking control + generation cap, per physical model (data-driven).
     #
-    # Gemma-family finetunes (composer/fable5, gemma4-coder) NEED the thinking
-    # channel ON or they ramble incoherently ([[composer-think-false-was-
-    # coherence-killer]]). But raw `think=true` is effectively `max` and makes
-    # gemma fill the whole max_tokens budget with reasoning — observed 10–12
-    # minute generations on a trivial turn → Cloudflare 524. So we cap gemma at
-    # `think="low"` (Ollama accepts level strings; see [[ollama-think-false-
-    # tools-reasoning]]) AND clamp `options.num_predict` to 6144 as a hard
-    # total-generation ceiling (caller-provided options win in
-    # _build_ollama_native_body, so this overrides the max_tokens=32000 Claude
-    # Code sends). "low" still routes native (/api/chat) so delta.reasoning
-    # becomes Anthropic thinking blocks.
+    # The profile table (settings.thinking_profiles, overridable via
+    # ANTHROPIC_THINKING_PROFILES env) drives three things at once:
+    #   - think: the Ollama /api/chat level (false/low/medium/high). ALWAYS set
+    #     explicitly here — leaving it unset was the footgun that sent gemma to
+    #     the /v1 path → full-power thinking → 12-min runaways → Cloudflare 524.
+    #     Any explicit value routes native (/api/chat), surfacing delta.reasoning
+    #     as Anthropic thinking blocks. NEVER raw True (= max → runaway).
+    #   - num_predict: hard total-generation ceiling (Lever B). Overrides the
+    #     max_tokens=32000 Claude Code sends via _build_ollama_native_body's
+    #     options.update() — caller options win.
+    #   - reasoning_words: optional soft system-prompt budget (Lever D). Gemma
+    #     has no native thinking_budget; an explicit instruction is the only
+    #     soft cap, and it's harmless to non-gemma models.
     #
-    # Every other model (Qwen3 coder14b, qwythos…) gets think=False: concise,
-    # fast answers via native /api/chat, and Qwen3 can't run away. See
-    # _wants_thinking() and docs/anthropic-shim-thinking-edge-cases.md §6.
-    if _wants_thinking(physical_model, settings):
-        chat_request.extra_params["think"] = "low"
-        opts = chat_request.extra_params.get("options")
-        if not isinstance(opts, dict):
-            opts = {}
-            chat_request.extra_params["options"] = opts
-        opts["num_predict"] = 6144
-    else:
-        chat_request.extra_params["think"] = False
+    # See docs/anthropic-shim-thinking-edge-cases.md §3 for the full table and
+    # §4 for the edge-case matrix this must satisfy (E1–E9).
+    profile = _resolve_thinking_profile(physical_model, settings)
+    _apply_thinking_profile(profile, body, chat_request)
+    # Optional: honor an incoming thinking.budget_tokens (Claude Code ultrathink
+    # etc.). Only raises the think level / num_predict above the profile — never
+    # wakes a think=False model. Best-effort; profile is the floor.
+    _maybe_apply_budget_passthrough(body, profile, chat_request)
 
     service = _build_tracing_service(settings)
     host = settings.langfuse_default_host

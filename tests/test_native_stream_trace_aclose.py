@@ -12,10 +12,15 @@ For a long time the ``generation.update(output=...)`` call lived AFTER the loop,
 so every native streaming trace recorded ``output=NULL`` in Langfuse even though
 the SSE itself delivered the content. This test drives the real shim-shaped
 consumption path (translator + aclose) and asserts the output is recorded.
+
+Also covers Lever G (generation timeout guard): a stream that would run past
+``max_generation_seconds`` is truncated with a synthetic length-finish chunk,
+and the finally-drain still records output/usage.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 from contextlib import asynccontextmanager
@@ -261,3 +266,167 @@ class _shim_chunk_adapter:  # noqa: N801 - mirrors anthropic_routes._gen_openai_
     async def aclose(self):
         with contextlib.suppress(RuntimeError, StopAsyncIteration):
             await self._sse_iter.aclose()
+
+
+# --------------------------------------------------------------------------- #
+# Lever G — generation timeout guard
+# --------------------------------------------------------------------------- #
+
+
+class _SlowFakeStreamResponse:
+    """Fake stream that sleeps before yielding each line. Used to trip the
+    generation-timeout guard (max_generation_seconds) deterministically."""
+
+    def __init__(self, lines: list[str], per_line_delay: float = 0.05):
+        self._lines = list(lines)
+        self._delay = per_line_delay
+        self.status_code = 200
+
+    async def aiter_lines(self):
+        while self._lines:
+            await asyncio.sleep(self._delay)
+            yield self._lines.pop(0)
+
+    async def aread(self) -> bytes:
+        return b""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _SlowFakeHttpStream:
+    def __init__(self, lines: list[str], per_line_delay: float = 0.05):
+        self._lines = lines
+        self._delay = per_line_delay
+
+    @asynccontextmanager
+    async def stream(self, method, url, **kwargs):
+        assert method == "POST"
+        yield _SlowFakeStreamResponse(self._lines, per_line_delay=self._delay)
+
+
+@pytest.mark.asyncio
+async def test_generation_guard_truncates_long_stream_with_length_finish(monkeypatch):
+    """A stream running past max_generation_seconds must emit a synthetic
+    finish_reason='length' chunk and terminate cleanly, instead of running
+    unbounded (the runaway → 12-min → 524 failure mode). Verifies Lever G."""
+    # 100 lines, each delayed 0.1s → 10s of upstream content. With the guard
+    # at 0.25s the upstream is truncated after the 3rd line at most.
+    lines = [_native_line({"role": "assistant", "content": f"tok{i} "}) for i in range(100)]
+    lines.append(_native_line({"role": "assistant", "content": ""}, done=True))
+    monkeypatch.setattr(services, "get_http_client", lambda: _SlowFakeHttpStream(lines, 0.1))
+
+    service, recorders = _make_service_with_recording()
+    # Override the default max_generation_seconds (90) down to 0.25s.
+    service._max_generation_seconds = 0.25
+
+    openai_sse = service.stream_chat_completion(_CREDENTIALS, _request(), "host")
+
+    chunks: list[dict] = []
+    async for raw in openai_sse:
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[len("data:") :].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            try:
+                parsed = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                chunks.append(parsed)
+
+    # The guard must have emitted a length-finish chunk.
+    finish_reasons = [
+        (c.get("choices") or [{}])[0].get("finish_reason") for c in chunks if c.get("choices")
+    ]
+    assert "length" in finish_reasons, f"guard didn't emit length finish; reasons={finish_reasons}"
+    # And the stream terminated ([DONE] reached — the for loop exited).
+    # Some content was emitted before the trip (the first 2-3 lines).
+    content_chunks = [
+        c
+        for c in chunks
+        if c.get("choices") and (c["choices"][0].get("delta") or {}).get("content")
+    ]
+    assert content_chunks, "no content emitted before guard trip"
+
+
+@pytest.mark.asyncio
+async def test_generation_guard_does_not_trip_under_threshold(monkeypatch):
+    """Under-threshold streams complete normally — the guard is a ceiling, not
+    a tight timeout, so fast streams aren't falsely truncated."""
+    lines = [
+        _native_line({"role": "assistant", "content": "hello world"}),
+        _native_line({"role": "assistant", "content": ""}, done=True, done_reason="stop"),
+    ]
+    # Fast stream (no delay).
+    monkeypatch.setattr(services, "get_http_client", lambda: _FakeHttpStream(lines))
+
+    service, _recorders = _make_service_with_recording()
+    service._max_generation_seconds = 5.0  # generous
+
+    openai_sse = service.stream_chat_completion(_CREDENTIALS, _request(), "host")
+    chunks: list[dict] = []
+    async for raw in openai_sse:
+        for line in raw.splitlines():
+            line = line.strip()
+            if line.startswith("data:"):
+                payload = line[len("data:") :].strip()
+                if payload and payload != "[DONE]":
+                    try:
+                        p = json.loads(payload)
+                        if isinstance(p, dict):
+                            chunks.append(p)
+                    except json.JSONDecodeError:
+                        pass
+
+    finish_reasons = [
+        (c.get("choices") or [{}])[0].get("finish_reason") for c in chunks if c.get("choices")
+    ]
+    assert "stop" in finish_reasons
+    assert "length" not in finish_reasons, "guard tripped on a fast stream"
+
+
+@pytest.mark.asyncio
+async def test_num_predict_caps_output_via_profile_options(monkeypatch):
+    """Verify the profile's num_predict forwards into the native body's
+    options (Lever B) — so Ollama caps total generation regardless of the
+    max_tokens=32000 the client sends. The body must carry options.num_predict."""
+    lines = [_native_line({"role": "assistant", "content": ""}, done=True)]
+    captured_bodies: list[dict] = []
+
+    class _CapturingHttpStream:
+        @asynccontextmanager
+        async def stream(self, method, url, **kwargs):
+            captured_bodies.append(kwargs["json"])
+            yield _FakeStreamResponse(lines)
+
+    monkeypatch.setattr(services, "get_http_client", lambda: _CapturingHttpStream())
+
+    service, _recorders = _make_service_with_recording()
+    req = ChatRequest(
+        model="gemma4-coder:latest",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        extra_params={
+            # Simulate what the shim's _apply_thinking_profile produces.
+            "think": "low",
+            "options": {"num_predict": 6144},
+            "max_tokens": 32000,  # what Claude Code sends
+        },
+    )
+    [_ async for _ in service.stream_chat_completion(_CREDENTIALS, req, "host")]
+
+    assert captured_bodies, "no native body was posted"
+    body = captured_bodies[0]
+    # num_predict must be the cap (6144), not the client's 32000.
+    assert body.get("options", {}).get("num_predict") == 6144, (
+        f"num_predict not forwarded as cap: {body.get('options')}"
+    )
+    # think level must survive as the string "low", not be coerced to True.
+    assert body.get("think") == "low"

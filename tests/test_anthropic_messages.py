@@ -772,8 +772,9 @@ async def test_gemma_physical_model_gets_think_low_and_num_predict_cap(client_fa
 
 @pytest.mark.asyncio
 async def test_non_gemma_physical_model_gets_think_false(client_factory):
-    """Qwen3 coder14b with think ON runs away — must be False, and no
-    num_predict cap is injected (the model is concise without thinking)."""
+    """Qwen3 coder14b with think ON runs away — must be False. The profile
+    still applies a num_predict cap (8192) as a hard ceiling independent of
+    whether thinking is on (defense-in-depth against /v1 rambling)."""
     settings = _make_settings(
         model_map_raw="claude-sonnet-*:coder14b:latest",
     )
@@ -791,7 +792,8 @@ async def test_non_gemma_physical_model_gets_think_false(client_factory):
         assert resp.status_code == 200
         ep = captured[0].captured_requests[0].extra_params
         assert ep["think"] is False
-        assert "options" not in ep or "num_predict" not in ep.get("options", {})
+        # coder14b profile caps total generation at 8192 regardless of think.
+        assert ep["options"]["num_predict"] == 8192
     finally:
         await client.aclose()
 
