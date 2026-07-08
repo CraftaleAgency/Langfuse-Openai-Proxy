@@ -212,21 +212,41 @@ def test_apply_skips_reasoning_words_when_none():
 # --- budget passthrough --------------------------------------------------- #
 
 
-def test_budget_passthrough_only_raises_level_never_lowers():
-    """A thinking.budget_tokens can only RAISE the level above the profile's
-    default — never LOWER it. A profile think=False can be raised to a level
-    when the caller explicitly asks for reasoning (Claude Code ultrathink);
-    a profile think="high" can't be lowered by a small budget."""
+def test_budget_passthrough_never_wakes_think_false_model():
+    """A profile think=False is a HARD LOCK. A caller thinking.budget_tokens
+    must never wake it — rank-comparison alone can't express this (False is
+    rank 0, any level beats it). Covers two production failure modes:
+
+      - coder14b: CAN think but pinned False as anti-runaway → waking it
+        recreates the 12-min runaway the pin prevents.
+      - qwen3coder30b: no think-template → Ollama 400 "does not support
+        thinking" if woken (the live 2026-07-06 regression this guards).
+
+    The profile's think AND num_predict stay authoritative (no lift).
+    """
     req = _make_request()
-    # coder14b profile: think=False, num_predict=8192
+    # coder14b profile shape: think=False, num_predict=8192
     profile = ThinkingProfile(think=False, num_predict=8192, reasoning_words=None)
-    body = {"thinking": {"type": "enabled", "budget_tokens": 20000}}
+    body = {"thinking": {"type": "enabled", "budget_tokens": 20000}}  # → "high"
     _apply_thinking_profile(profile, body, req)
     _maybe_apply_budget_passthrough(body, profile, req)
-    # Raised to "high" (rank 3) above profile False (rank 0) — caller wins.
-    assert req.extra_params["think"] == "high"
-    # num_predict is lifted to budget + headroom
-    assert req.extra_params["options"]["num_predict"] >= 20000
+    # Hard-locked: think stays False, num_predict stays at the profile cap.
+    assert req.extra_params["think"] is False
+    assert req.extra_params["options"]["num_predict"] == 8192
+
+
+def test_budget_passthrough_never_wakes_qwen3coder30b_no_template():
+    """Regression for the live 2026-07-06 incident: qwen3coder30b (opus) has no
+    think-template, so any think!=false → Ollama 400 mid-Claude-Code-turn. The
+    hard lock must hold even for a large ultrathink budget that would otherwise
+    map to "high"."""
+    req = _make_request()
+    profile = ThinkingProfile(think=False, num_predict=4608, reasoning_words=300)
+    body = {"thinking": {"type": "enabled", "budget_tokens": 31948}}  # ultrathink → "high"
+    _apply_thinking_profile(profile, body, req)
+    _maybe_apply_budget_passthrough(body, profile, req)
+    assert req.extra_params["think"] is False
+    assert req.extra_params["options"]["num_predict"] == 4608
 
 
 def test_budget_passthrough_never_lowers_a_high_profile():

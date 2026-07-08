@@ -264,7 +264,22 @@ def _maybe_apply_budget_passthrough(
     num_predict so the budget + answer headroom both fit under the cap. Falls
     back to the profile's num_predict when the budget-derived cap would be
     smaller (defense-in-depth against tiny budgets starving the answer).
+
+    A profile ``think=False`` is a HARD LOCK — the model has no think-template
+    (e.g. qwen3coder30b unsloth Q-builds → Ollama ``400 "does not support
+    thinking"``) or the operator pinned thinking off as an anti-runaway measure
+    (coder14b). The passthrough must never wake such a model or lift its
+    num_predict cap: the profile stays fully authoritative. Rank-comparison
+    alone can't express this (False is rank 0, any level beats it), so the
+    hard lock is gated before any mutation.
     """
+    # Hard lock: never wake a think=False model on a caller budget. The
+    # rank-comparison below treats False as 0, so any budget>=1024 ("low"+)
+    # would otherwise override it — 400 on no-template models, runaway on
+    # pinned-off ones. Profile owns think AND num_predict here.
+    if profile.think is False:
+        return
+
     thinking = body.get("thinking")
     if not isinstance(thinking, dict) or thinking.get("type") != "enabled":
         return
