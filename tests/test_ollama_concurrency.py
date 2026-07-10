@@ -382,3 +382,37 @@ async def test_openai_compat_v1_stream_serializes():
     assert not _overlap(fake_openai.windows[0], fake_openai.windows[1]), (
         f"/v1 streams overlapped: {fake_openai.windows}"
     )
+
+
+@pytest.mark.asyncio
+async def test_slot_released_on_mid_stream_client_disconnect(monkeypatch):
+    """A client disconnecting mid-stream throws GeneratorExit into the yield.
+    The slot must still release (the finally's first line) — otherwise one
+    cancelled request would exhaust the semaphore and hang every later caller.
+    This is the one cleanup path not covered by the full-drain / upstream-error
+    tests: a raw client cancel while content is actively flowing."""
+    services.TracingService.reset_ollama_concurrency()
+    # Many slow lines so the stream is mid-flight when we tear it down.
+    lines = [_native_line({"role": "assistant", "content": f"tok{i} "}) for i in range(50)]
+    lines.append(_native_line({"role": "assistant", "content": ""}, done=True, done_reason="stop"))
+    fake = _GenTrackingHttp(lines, delay=0.02)
+    monkeypatch.setattr(services, "get_http_client", lambda: fake)
+
+    service = _make_service(ollama_concurrency=1)
+    gen = service.stream_chat_completion(_CREDENTIALS, _request(), "host")
+
+    # Consume one chunk (mid-stream), then tear down like a client disconnect.
+    ait = gen.__aiter__()
+    await ait.__anext__()  # one SSE chunk consumed
+    await gen.aclose()  # GeneratorExit at the next yield -> finally must release
+
+    # Follow-up generation must complete promptly — it would block forever if
+    # the aclose path had leaked the slot.
+    good_lines = [
+        _native_line({"role": "assistant", "content": "ok"}),
+        _native_line({"role": "assistant", "content": ""}, done=True, done_reason="stop"),
+    ]
+    good_fake = _GenTrackingHttp(good_lines, delay=0.01)
+    monkeypatch.setattr(services, "get_http_client", lambda: good_fake)
+    await asyncio.wait_for(_drain(service), timeout=5)
+    assert len(good_fake.windows) == 1, "follow-up never reached upstream — slot leaked on aclose"
