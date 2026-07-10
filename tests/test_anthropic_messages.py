@@ -130,6 +130,8 @@ class FakeTracingService:
         request: ChatRequest,
         host: str,
         apply_max_tokens_floor: bool = True,
+        *,
+        guard_from_first_token: bool = False,
     ) -> AsyncIterator[str]:
         self.captured_requests.append(request)
         self.captured_apply_floor.append(apply_max_tokens_floor)

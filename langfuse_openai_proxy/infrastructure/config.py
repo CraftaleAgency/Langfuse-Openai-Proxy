@@ -91,6 +91,18 @@ def _parse_anthropic_model_map(raw: str) -> dict[str, str]:
     return out
 
 
+def _parse_host_allowlist(raw: str) -> list[str]:
+    """Parse LOCAL_GUARD_HOSTS (comma-separated) into a lowercased, de-blanked list.
+
+    Empty → []. Identifies direct/local callers whose streaming generation guard
+    resets on the first emitted token (excluding cold model-load time) rather than
+    counting from stream-open. Matched against the incoming Host header.
+    """
+    if not raw:
+        return []
+    return [h.strip().lower() for h in raw.split(",") if h.strip()]
+
+
 @dataclass(frozen=True)
 class Settings:
     """Application settings from environment variables."""
@@ -223,6 +235,15 @@ class Settings:
     # Mirrored at the Ollama layer by OLLAMA_MAX_LOADED_MODELS=1, which also
     # protects direct-localhost callers that bypass this proxy entirely.
     ollama_concurrency: int = int(os.environ.get("OLLAMA_CONCURRENCY", "1") or "1")
+    # Comma-separated incoming Host values (e.g. "localhost:8000,127.0.0.1:8000")
+    # identifying direct/local callers. For these, the streaming generation guard
+    # resets on the first emitted token (so a cold ~88s model load doesn't eat
+    # the budget) instead of counting from stream-open. Unset → empty → the guard
+    # uses the total cap everywhere (safe default: the cloud path MUST keep the
+    # total cap to stay under Cloudflare's 120s 524). Stored raw; resolved into
+    # `local_guard_hosts` in __post_init__.
+    local_guard_hosts_raw: str = os.environ.get("LOCAL_GUARD_HOSTS", "")
+    local_guard_hosts: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         # frozen=True blocks normal assignment, so use object.__setattr__.
@@ -241,4 +262,10 @@ class Settings:
                 self,
                 "thinking_profiles",
                 env_profiles or _DEFAULT_THINKING_PROFILES,
+            )
+        if not self.local_guard_hosts:
+            object.__setattr__(
+                self,
+                "local_guard_hosts",
+                _parse_host_allowlist(self.local_guard_hosts_raw),
             )

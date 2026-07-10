@@ -22,7 +22,7 @@ from ..domain.services import TracingService
 from ..infrastructure.config import Settings
 from ..infrastructure.host_validation import validate_langfuse_host
 from ..infrastructure.openai_client import create_openai_client, get_http_client
-from .dependencies import get_settings, get_tracing_service
+from .dependencies import get_settings, get_tracing_service, is_local_request
 
 router = APIRouter()
 
@@ -185,7 +185,11 @@ async def chat_completions(
     if stream:
         return StreamingResponse(
             tracing_service.stream_chat_completion(
-                credentials, chat_request, host, reasoning_as_content=reasoning_override
+                credentials,
+                chat_request,
+                host,
+                reasoning_as_content=reasoning_override,
+                guard_from_first_token=is_local_request(request, settings),
             ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},

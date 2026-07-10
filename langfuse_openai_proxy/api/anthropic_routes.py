@@ -34,7 +34,7 @@ from ..domain.services import TracingService
 from ..infrastructure.config import Settings
 from ..infrastructure.langfuse_client import create_langfuse_client
 from ..infrastructure.openai_client import create_openai_client
-from .dependencies import get_settings
+from .dependencies import get_settings, is_local_request
 
 logger = logging.getLogger("uvicorn.error")
 _SHIM_DEBUG = os.environ.get("ANTHROPIC_SHIM_DEBUG", "").lower() in ("1", "true", "yes")
@@ -403,6 +403,9 @@ async def create_message(
 
     service = _build_tracing_service(settings)
     host = settings.langfuse_default_host
+    # Local callers (no Cloudflare 524 ceiling) get a generation-only guard that
+    # excludes cold model-load time; the cloud path keeps the total stream-open cap.
+    guard_from_first_token = is_local_request(request, settings)
 
     # Echo back the alias the client asked for, not the physical model name —
     # Claude Code's UI and cache key on the model field it sent.
@@ -425,7 +428,11 @@ async def create_message(
 
         async def anthropic_event_stream() -> AsyncIterator[str]:
             openai_sse = service.stream_chat_completion(
-                credentials, chat_request, host, apply_max_tokens_floor=False
+                credentials,
+                chat_request,
+                host,
+                apply_max_tokens_floor=False,
+                guard_from_first_token=guard_from_first_token,
             )
             chunk_iter = _gen_openai_chunks(openai_sse)
             translator = openai_to_anthropic_stream(

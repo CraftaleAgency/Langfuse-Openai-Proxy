@@ -1053,6 +1053,8 @@ class TracingService:
         self,
         request: ChatRequest,
         reasoning_as_content: bool | None = None,
+        *,
+        guard_from_first_token: bool = False,
     ) -> AsyncGenerator[str, None]:
         """Stream from Ollama's native /api/chat in OpenAI SSE shape."""
         reasoning_as_content = (
@@ -1080,6 +1082,12 @@ class TracingService:
         # normally. See Lever G / cloudflare-524-prompt-eval-ceiling.
         guard_start = time.monotonic()
         guard_tripped = False
+        # Path-aware guard: for known-local callers (no Cloudflare 524 ceiling)
+        # reset the clock on the first emitted token so a cold model load
+        # (~88s for qwen3coder30b) doesn't consume the budget. No-op until the
+        # first content/reasoning token arrives; if none ever does, the original
+        # stream-open start still governs (safe total-cap fallback).
+        guard_reset_done = False
 
         try:
             # Strip inline scaffolding tags (<thinking>/<analysis>/<plan>/…) the
@@ -1162,6 +1170,11 @@ class TracingService:
                         if (
                             self._max_generation_seconds > 0
                             and not guard_tripped
+                            # In generation mode (local caller) don't enforce the
+                            # cap until the first token has arrived and reset the
+                            # clock — cold model-load time is fully excluded. A
+                            # truly hung load is backstopped by httpx's 600s timeout.
+                            and (not guard_from_first_token or guard_reset_done)
                             and (time.monotonic() - guard_start) > self._max_generation_seconds
                         ):
                             guard_tripped = True
@@ -1197,6 +1210,16 @@ class TracingService:
                         msg = chunk.get("message", {}) or {}
                         content = msg.get("content", "") or ""
                         reasoning = msg.get("reasoning", "") or ""
+                        # Reset the guard clock on the first emitted token (content
+                        # or reasoning) so cold model-load time is excluded for local
+                        # callers. One-shot; idempotent for the rest of the stream.
+                        if (
+                            guard_from_first_token
+                            and not guard_reset_done
+                            and (content or reasoning)
+                        ):
+                            guard_start = time.monotonic()
+                            guard_reset_done = True
                         tool_calls = msg.get("tool_calls") or []
                         if not content and reasoning and reasoning_as_content:
                             content = reasoning
@@ -1372,6 +1395,8 @@ class TracingService:
         host: str,
         apply_max_tokens_floor: bool = True,
         reasoning_as_content: bool | None = None,
+        *,
+        guard_from_first_token: bool = False,
     ) -> AsyncGenerator[str, None]:
         """Execute streaming chat completion with Langfuse tracing.
 
@@ -1429,7 +1454,9 @@ class TracingService:
             collected_tool_calls: dict = {}
             captured_usage: dict | None = None
             native_gen = self._ollama_native_stream(
-                request, reasoning_as_content=reasoning_as_content
+                request,
+                reasoning_as_content=reasoning_as_content,
+                guard_from_first_token=guard_from_first_token,
             )
             try:
                 async for sse_chunk in native_gen:
@@ -1518,11 +1545,15 @@ class TracingService:
             # past max_generation_seconds. See _ollama_native_stream for details.
             guard_start = time.monotonic()
             guard_tripped = False
+            # Path-aware guard (see _ollama_native_stream): reset on first token
+            # for local callers so cold load time is excluded.
+            guard_reset_done = False
 
             async for chunk in stream:
                 if (
                     self._max_generation_seconds > 0
                     and not guard_tripped
+                    and (not guard_from_first_token or guard_reset_done)
                     and (time.monotonic() - guard_start) > self._max_generation_seconds
                 ):
                     guard_tripped = True
@@ -1543,6 +1574,16 @@ class TracingService:
                     yield f"data: {json.dumps(length_data)}\n\n"
                     break
                 data = json.loads(chunk.model_dump_json())
+
+                # Reset the guard clock on the first emitted token (content or
+                # reasoning) so cold model-load time is excluded for local callers.
+                if guard_from_first_token and not guard_reset_done:
+                    for _choice in data.get("choices") or []:
+                        _delta = _choice.get("delta") or {}
+                        if _delta.get("content") or _delta.get("reasoning"):
+                            guard_start = time.monotonic()
+                            guard_reset_done = True
+                            break
 
                 # Remap reasoning → content for clients that only read `content`.
                 # Ollama's /v1 endpoint streams reasoning-model output in
