@@ -762,6 +762,22 @@ class TracingService:
     a LangfuseGeneration with .update() for data and .end() to finalize.
     """
 
+    # Shared across all per-request instances (TracingService is constructed
+    # per request via get_tracing_service, so an instance attribute wouldn't
+    # serialize across requests). Lazily created on the first __init__ with a
+    # positive limit; first writer wins (a single deployment has one limit).
+    # reset_ollama_concurrency() lets tests drop it so each builds a fresh
+    # semaphore on its own event loop (pytest-asyncio runs each test on a new
+    # loop; a semaphore created on loop A can't safely wake waiters from B).
+    _ollama_concurrency_sem: asyncio.Semaphore | None = None
+
+    @classmethod
+    def reset_ollama_concurrency(cls) -> None:
+        """Drop the shared generation-slot semaphore. Tests call this so each
+        builds a fresh one on its own event loop. No-op in production (one
+        long-lived uvicorn loop owns the semaphore for the whole process)."""
+        cls._ollama_concurrency_sem = None
+
     def __init__(
         self,
         langfuse_client_factory: type,
@@ -773,6 +789,7 @@ class TracingService:
         chat_think_off: bool = False,
         strip_thinking_tags: bool = True,
         max_generation_seconds: float = 90.0,
+        ollama_concurrency: int = 1,
     ):
         self._create_langfuse = langfuse_client_factory
         self._openai = openai_client
@@ -799,6 +816,19 @@ class TracingService:
         # keeps the cloud-domain turn well under Cloudflare's 120s edge read
         # timeout (cloudflare-524-prompt-eval-ceiling). 0 disables the guard.
         self._max_generation_seconds = max_generation_seconds
+        # Cap on concurrent in-flight Ollama generations (Option B). The 12GB
+        # GPU can't hold two large models at once (qwen3coder30b ~10GB +
+        # gemma4-coder ~7.8GB > 12GB), so overlapping generations trigger an
+        # eviction/reload storm — the "two calls at once crashes" symptom.
+        # Holding one slot per generation for its whole duration (across
+        # streaming yields) makes concurrent requests queue instead of
+        # thrashing VRAM. <=0 disables (rely on Ollama's own limits). Mirrored
+        # at the Ollama layer by OLLAMA_MAX_LOADED_MODELS=1, which also
+        # protects direct-localhost callers that bypass this proxy.
+        self._ollama_concurrency = max(0, int(ollama_concurrency))
+        cls = type(self)
+        if self._ollama_concurrency > 0 and cls._ollama_concurrency_sem is None:
+            cls._ollama_concurrency_sem = asyncio.Semaphore(self._ollama_concurrency)
 
     async def chat_completion(
         self,
@@ -847,6 +877,15 @@ class TracingService:
             metadata={"stream": False},
         )
 
+        # Hold one of the limited Ollama generation slots for the whole upstream
+        # generation so two requests can't overlap on the 12GB GPU (which would
+        # force an eviction/reload storm). Placed after generation.start_observation
+        # (the last setup step that can throw) so an exception there can't leak a
+        # slot; both routing branches' finally blocks release it. No-op when the
+        # concurrency limit is disabled (<=0). See __init__ for the full rationale.
+        _sem = type(self)._ollama_concurrency_sem
+        if _sem is not None:
+            await _sem.acquire()
         # Route to Ollama's native /api/chat when the caller explicitly
         # requests thinking control — the OpenAI-compat /v1 endpoint
         # silently ignores `think` and lets reasoning models burn the
@@ -877,6 +916,8 @@ class TracingService:
                 generation.end()
                 raise
             finally:
+                if _sem is not None:
+                    _sem.release()
                 _schedule_flush(lf)
             return data
 
@@ -908,6 +949,8 @@ class TracingService:
             generation.end()
             raise
         finally:
+            if _sem is not None:
+                _sem.release()
             _schedule_flush(lf)
 
         data = response.model_dump()
@@ -1367,6 +1410,15 @@ class TracingService:
             metadata={"stream": True},
         )
 
+        # Hold one of the limited Ollama generation slots for the whole upstream
+        # stream (across yields) so two generations can't overlap on the 12GB
+        # GPU. Released in each routing branch's finally — including the
+        # aclose→GeneratorExit path the shim's translator triggers when it
+        # breaks on finish_reason. No-op when concurrency limiting is disabled.
+        # See chat_completion() / __init__ for the full rationale.
+        _sem = type(self)._ollama_concurrency_sem
+        if _sem is not None:
+            await _sem.acquire()
         # Native routing for the same reason as the non-streaming path —
         # Ollama's /v1 endpoint silently ignores `think` and lets reasoning
         # models emit on `delta.reasoning` with empty `delta.content`. See
@@ -1405,6 +1457,8 @@ class TracingService:
                 generation.update(level="ERROR", status_message=str(e))
                 raise
             finally:
+                if _sem is not None:
+                    _sem.release()
                 # The shim's translator breaks on finish_reason and aclose()s
                 # this generator, throwing GeneratorExit into the yield above
                 # (BaseException, so the except above doesn't catch it; only
@@ -1563,6 +1617,8 @@ class TracingService:
             generation.update(level="ERROR", status_message=str(e))
             raise
         finally:
+            if _sem is not None:
+                _sem.release()
             # Record output BEFORE end(), in finally. See the native-stream path
             # for the full rationale: reasoning-aware clients (the Anthropic
             # shim's translator) break on finish_reason and aclose() this

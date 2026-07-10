@@ -32,4 +32,5 @@ def get_tracing_service(settings: Settings = Depends(get_settings)) -> TracingSe
         chat_think_off=settings.chat_think_off,
         strip_thinking_tags=settings.strip_thinking_tags,
         max_generation_seconds=settings.max_generation_seconds,
+        ollama_concurrency=settings.ollama_concurrency,
     )

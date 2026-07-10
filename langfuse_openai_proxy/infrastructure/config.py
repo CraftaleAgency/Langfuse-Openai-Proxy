@@ -211,6 +211,16 @@ class Settings:
     # read timeout (cloudflare-524-prompt-eval-ceiling) so a runaway thinking
     # model can't hang the cloud-domain turn.
     max_generation_seconds: float = float(os.environ.get("MAX_GENERATION_SECONDS", "90") or "90")
+    # Cap on concurrent in-flight Ollama generations the proxy lets through
+    # (Option B). The 12GB GPU can't hold two large models at once
+    # (qwen3coder30b ~10GB + gemma4-coder ~7.8GB > 12GB), so overlapping
+    # generations trigger an eviction/reload storm — concurrent requests then
+    # contend for VRAM and one appears to "crash". Default 1 serializes: the
+    # 2nd concurrent request queues until the 1st's generation finishes.
+    # 0 disables (rely solely on Ollama's own OLLAMA_MAX_LOADED_MODELS).
+    # Mirrored at the Ollama layer by OLLAMA_MAX_LOADED_MODELS=1, which also
+    # protects direct-localhost callers that bypass this proxy entirely.
+    ollama_concurrency: int = int(os.environ.get("OLLAMA_CONCURRENCY", "1") or "1")
 
     def __post_init__(self) -> None:
         # frozen=True blocks normal assignment, so use object.__setattr__.
