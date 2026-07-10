@@ -320,7 +320,7 @@ async def test_generation_guard_truncates_long_stream_with_length_finish(monkeyp
     monkeypatch.setattr(services, "get_http_client", lambda: _SlowFakeHttpStream(lines, 0.1))
 
     service, recorders = _make_service_with_recording()
-    # Override the default max_generation_seconds (90) down to 0.25s.
+    # Override the default max_generation_seconds (110) down to 0.25s.
     service._max_generation_seconds = 0.25
 
     openai_sse = service.stream_chat_completion(_CREDENTIALS, _request(), "host")

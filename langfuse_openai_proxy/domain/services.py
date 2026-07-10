@@ -788,7 +788,7 @@ class TracingService:
         max_tokens_floor: int | None = None,
         chat_think_off: bool = False,
         strip_thinking_tags: bool = True,
-        max_generation_seconds: float = 90.0,
+        max_generation_seconds: float = 110.0,
         ollama_concurrency: int = 1,
     ):
         self._create_langfuse = langfuse_client_factory

@@ -207,10 +207,12 @@ class Settings:
     thinking_profiles: dict[str, dict] = field(default_factory=dict)
     # Wall-clock generation guard (Lever G). Abort upstream iteration if a
     # stream runs longer than this many seconds, emitting finish_reason="length"
-    # + [DONE]. Default 90 keeps us comfortably under Cloudflare's 120s edge
-    # read timeout (cloudflare-524-prompt-eval-ceiling) so a runaway thinking
-    # model can't hang the cloud-domain turn.
-    max_generation_seconds: float = float(os.environ.get("MAX_GENERATION_SECONDS", "90") or "90")
+    # + [DONE]. Default 110 stays under Cloudflare's 120s edge read timeout
+    # (cloudflare-524-prompt-eval-ceiling) — the guard truncates at 110 so the
+    # response still sends before a 524 — while giving a cold 30B opus load
+    # (~88s before first token, see ollama-concurrency-serialization) headroom
+    # to finish a turn. 0 disables.
+    max_generation_seconds: float = float(os.environ.get("MAX_GENERATION_SECONDS", "110") or "110")
     # Cap on concurrent in-flight Ollama generations the proxy lets through
     # (Option B). The 12GB GPU can't hold two large models at once
     # (qwen3coder30b ~10GB + gemma4-coder ~7.8GB > 12GB), so overlapping
