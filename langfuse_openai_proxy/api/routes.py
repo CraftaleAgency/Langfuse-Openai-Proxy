@@ -10,7 +10,7 @@ import httpx
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import Response, StreamingResponse
 
-from ..domain.errors import MissingCredentialsError, UpstreamError
+from ..domain.errors import InvalidCredentialsError, MissingCredentialsError, UpstreamError
 from ..domain.models import (
     ChatRequest,
     Credentials,
@@ -83,6 +83,31 @@ def parse_credentials(
     return Credentials(public_key=public_key, secret_key=secret_key)
 
 
+def _enforce_env_credentials(credentials: Credentials, settings: Settings) -> None:
+    """Fail-closed credential check for single-tenant deployments.
+
+    Only active when REQUIRE_ENV_CREDENTIALS is enabled AND both env keys are
+    configured. The request's parsed public/secret key pair must match
+    LANGFUSE_PUBLIC_KEY/LANGFUSE_SECRET_KEY exactly; anything else raises
+    InvalidCredentialsError → 401 before any upstream call or generation slot
+    is acquired. Mirrors the Anthropic shim's fail-closed contract
+    (_resolve_anthropic_credentials): a leaked or rotated-away key must not be
+    able to drive the upstream GPU even if the proxy itself stays up.
+    """
+    if not settings.require_env_credentials:
+        return
+    if not settings.langfuse_secret_key:
+        # Misconfigured enforcement — fail closed rather than allow all.
+        raise InvalidCredentialsError(
+            "Credential enforcement requested but LANGFUSE_SECRET_KEY is not configured"
+        )
+    if (
+        credentials.secret_key != settings.langfuse_secret_key
+        or credentials.public_key != settings.langfuse_public_key
+    ):
+        raise InvalidCredentialsError("Invalid Langfuse credentials")
+
+
 @router.get("/health")
 async def health():
     """Health check endpoint."""
@@ -105,7 +130,10 @@ async def list_models(
     bare stem as a sibling entry so the advertised surface matches what the
     server actually accepts.
     """
-    parse_credentials(authorization, x_langfuse_public_key, request.query_params.get("langfuse_pk"))
+    credentials = parse_credentials(
+        authorization, x_langfuse_public_key, request.query_params.get("langfuse_pk")
+    )
+    _enforce_env_credentials(credentials, settings)
     openai = create_openai_client(settings.upstream_base_url, settings.upstream_api_key)
     models = await openai.models.list()
     data = models.model_dump()
@@ -130,7 +158,10 @@ async def get_model(
     settings: Settings = Depends(get_settings),
 ):
     """Proxy single model info from upstream, with list fallback. Requires authentication."""
-    parse_credentials(authorization, x_langfuse_public_key, request.query_params.get("langfuse_pk"))
+    credentials = parse_credentials(
+        authorization, x_langfuse_public_key, request.query_params.get("langfuse_pk")
+    )
+    _enforce_env_credentials(credentials, settings)
     openai = create_openai_client(settings.upstream_base_url, settings.upstream_api_key)
 
     # Try direct lookup first
@@ -182,6 +213,7 @@ async def chat_completions(
     """Proxy chat completions with Langfuse tracing."""
     langfuse_pk = request.query_params.get("langfuse_pk")
     credentials = parse_credentials(authorization, x_langfuse_public_key, langfuse_pk)
+    _enforce_env_credentials(credentials, settings)
     raw_host = x_langfuse_host or settings.langfuse_default_host
     # Security: validate user-supplied host to prevent SSRF / credential exfiltration
     host = validate_langfuse_host(raw_host) if x_langfuse_host else raw_host
@@ -249,6 +281,7 @@ async def embeddings(
     """Proxy embeddings with Langfuse tracing."""
     langfuse_pk = request.query_params.get("langfuse_pk")
     credentials = parse_credentials(authorization, x_langfuse_public_key, langfuse_pk)
+    _enforce_env_credentials(credentials, settings)
     raw_host = x_langfuse_host or settings.langfuse_default_host
     # Security: validate user-supplied host to prevent SSRF / credential exfiltration
     host = validate_langfuse_host(raw_host) if x_langfuse_host else raw_host
@@ -280,6 +313,7 @@ async def responses(
     """Proxy Responses API with Langfuse tracing."""
     langfuse_pk = request.query_params.get("langfuse_pk")
     credentials = parse_credentials(authorization, x_langfuse_public_key, langfuse_pk)
+    _enforce_env_credentials(credentials, settings)
     raw_host = x_langfuse_host or settings.langfuse_default_host
     host = validate_langfuse_host(raw_host) if x_langfuse_host else raw_host
 
@@ -325,7 +359,10 @@ async def proxy_passthrough(
     Rejects path traversal sequences for defense in depth.
     """
     # Security: require authentication on all passthrough requests
-    parse_credentials(authorization, x_langfuse_public_key, request.query_params.get("langfuse_pk"))
+    credentials = parse_credentials(
+        authorization, x_langfuse_public_key, request.query_params.get("langfuse_pk")
+    )
+    _enforce_env_credentials(credentials, settings)
 
     # Security: reject path traversal sequences
     if ".." in path or "//" in path:

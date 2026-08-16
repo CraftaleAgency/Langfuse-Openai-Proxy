@@ -17,6 +17,15 @@ class MissingCredentialsError(ProxyError):
     """Raised when Langfuse credentials are missing or incomplete."""
 
 
+class InvalidCredentialsError(ProxyError):
+    """Raised when Langfuse credentials don't match the deployment's env keys.
+
+    Only raised when REQUIRE_ENV_CREDENTIALS enforcement is enabled: the
+    request carried well-formed credentials, but they are not this
+    deployment's keys — reject before any upstream generation.
+    """
+
+
 class UpstreamError(ProxyError):
     """Raised when the upstream LLM proxy returns an error."""
 

@@ -15,7 +15,12 @@ this envelope: it reads ``error.message``, which we preserve.
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from ..domain.errors import MissingCredentialsError, ProxyError, UpstreamError
+from ..domain.errors import (
+    InvalidCredentialsError,
+    MissingCredentialsError,
+    ProxyError,
+    UpstreamError,
+)
 
 
 def _error_type_for_status(status_code: int) -> str:
@@ -66,6 +71,10 @@ def register_error_handlers(app) -> None:
                 " and X-Langfuse-Public-Key header."
             ),
         )
+
+    @app.exception_handler(InvalidCredentialsError)
+    async def invalid_credentials_handler(request: Request, exc: InvalidCredentialsError):
+        return anthropic_error_response(401, exc.message)
 
     @app.exception_handler(UpstreamError)
     async def upstream_error_handler(request: Request, exc: UpstreamError):

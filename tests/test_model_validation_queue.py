@@ -245,7 +245,13 @@ async def test_models_route_adds_bare_aliases(monkeypatch):
     settings = type(
         "S",
         (),
-        {"upstream_base_url": "http://ollama:11434/v1", "upstream_api_key": ""},
+        {
+            "upstream_base_url": "http://ollama:11434/v1",
+            "upstream_api_key": "",
+            "require_env_credentials": False,
+            "langfuse_public_key": "",
+            "langfuse_secret_key": "",
+        },
     )()
 
     from langfuse_openai_proxy.api.routes import list_models

@@ -4,6 +4,7 @@ Unit tests verify auth logic in-process (no network).
 Integration tests verify against a real deployed proxy.
 """
 
+import httpx
 import pytest
 
 # === UNIT TESTS ===
@@ -71,6 +72,154 @@ class TestAuthEnforcementUnit:
         r = await client.post("/v1/chat/completions", json={})
         assert "Traceback" not in r.text
         assert ".py" not in r.text
+
+
+# === ENFORCEMENT TESTS (REQUIRE_ENV_CREDENTIALS=true) ===
+
+
+def _override_settings(app, **overrides):
+    """Override the app's Settings dependency (defaults bake at import, so
+    dependency_overrides is the only reliable way to flip them per-test)."""
+    import dataclasses
+
+    from langfuse_openai_proxy.api.dependencies import get_settings
+
+    app.dependency_overrides[get_settings] = lambda: dataclasses.replace(
+        get_settings(), **overrides
+    )
+
+
+class TestEnvCredentialEnforcementUnit:
+    """With REQUIRE_ENV_CREDENTIALS on, mismatched keys are rejected 401.
+
+    The base fixtures run with enforcement off (multi-tenant tracing default),
+    so these tests override the Settings dependency per-app to exercise the
+    fail-closed path: well-formed-but-wrong credentials must not reach the
+    upstream, and the correct env keys must clear the guard.
+    """
+
+    @pytest.fixture
+    def enforced_app(self):
+        """Fresh app with REQUIRE_ENV_CREDENTIALS + env keys active."""
+        from langfuse_openai_proxy.api.app import create_app
+
+        app = create_app()
+        _override_settings(
+            app,
+            require_env_credentials=True,
+            langfuse_public_key="pk-lf-env-public",
+            langfuse_secret_key="sk-lf-env-secret",
+        )
+        return app
+
+    @pytest.fixture
+    def enforced_app_stubbed(self, enforced_app):
+        """Same, with the TracingService stubbed so valid-credential requests
+        return without touching any upstream (unit scope: auth only)."""
+
+        class _StubService:
+            async def validate_model(self, model):
+                return None
+
+            async def acquire_generation_slot(self, timeout):
+                return None
+
+            async def chat_completion(self, credentials, chat_request, host, **kw):
+                return {"choices": [{"message": {"content": "ok"}}]}
+
+        from langfuse_openai_proxy.api.dependencies import get_tracing_service
+
+        enforced_app.dependency_overrides[get_tracing_service] = lambda: _StubService()
+        return enforced_app
+
+    @pytest.fixture
+    async def enforced_stub_client(self, enforced_app_stubbed):
+        transport = httpx.ASGITransport(app=enforced_app_stubbed)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            yield ac
+
+    @pytest.fixture
+    async def enforced_client(self, enforced_app):
+        transport = httpx.ASGITransport(app=enforced_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            yield ac
+
+    @pytest.mark.asyncio
+    async def test_chat_wrong_credentials_401(self, enforced_client):
+        """Well-formed but wrong keys must be rejected before generation."""
+        r = await enforced_client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": "Bearer pk-lf-leaked-public|sk-lf-leaked-secret",
+                "Content-Type": "application/json",
+            },
+            json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r.status_code == 401
+        body = r.json()
+        assert "error" in body
+
+    @pytest.mark.asyncio
+    async def test_chat_valid_env_credentials_pass_auth(self, enforced_stub_client):
+        """Env-matching keys clear the guard and reach the (stubbed) service."""
+        r = await enforced_stub_client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": "Bearer pk-lf-env-public|sk-lf-env-secret",
+                "Content-Type": "application/json",
+            },
+            json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r.status_code == 200
+        assert r.json()["choices"][0]["message"]["content"] == "ok"
+
+    @pytest.mark.asyncio
+    async def test_embeddings_wrong_credentials_401(self, enforced_client):
+        r = await enforced_client.post(
+            "/v1/embeddings",
+            headers={
+                "Authorization": "Bearer pk-lf-leaked-public|sk-lf-leaked-secret",
+                "Content-Type": "application/json",
+            },
+            json={"model": "text-embedding-3-small", "input": "hello"},
+        )
+        assert r.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_models_wrong_credentials_401(self, enforced_client):
+        r = await enforced_client.get(
+            "/v1/models",
+            headers={"Authorization": "Bearer pk-lf-leaked-public|sk-lf-leaked-secret"},
+        )
+        assert r.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_passthrough_wrong_credentials_401(self, enforced_client):
+        r = await enforced_client.get(
+            "/v1/audio/transcriptions",
+            headers={"Authorization": "Bearer pk-lf-leaked-public|sk-lf-leaked-secret"},
+        )
+        assert r.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_misconfigured_enforcement_fails_closed(self):
+        """Enforcement on + no env secret key → 401, never open access."""
+        from langfuse_openai_proxy.api.app import create_app
+
+        app = create_app()
+        _override_settings(app, require_env_credentials=True)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            r = await ac.post(
+                "/v1/chat/completions",
+                headers={
+                    "Authorization": "Bearer pk-lf-any|sk-lf-any",
+                    "Content-Type": "application/json",
+                },
+                json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]},
+            )
+        assert r.status_code == 401
+        assert "not configured" in r.json()["error"]["message"]
 
 
 # === INTEGRATION TESTS ===

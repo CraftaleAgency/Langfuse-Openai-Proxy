@@ -118,6 +118,20 @@ class Settings:
     # only validates a single shared token for auth.
     langfuse_public_key: str = os.environ.get("LANGFUSE_PUBLIC_KEY", "")
     langfuse_secret_key: str = os.environ.get("LANGFUSE_SECRET_KEY", "")
+    # When True, the OpenAI routes (/v1/chat/completions, /v1/embeddings,
+    # /v1/responses, /v1/models, passthrough) validate per-request Langfuse
+    # credentials against LANGFUSE_PUBLIC_KEY/LANGFUSE_SECRET_KEY from this env
+    # and reject mismatches with 401 BEFORE any upstream generation starts — the
+    # same fail-closed contract the Anthropic shim already enforces. Default off
+    # preserves multi-tenant tracing (any valid-shaped key pair proxies through);
+    # enable on single-tenant deployments, especially internet-exposed ones, so
+    # leaked or rotated-away keys cannot drive the upstream GPU.
+    require_env_credentials: bool = os.environ.get("REQUIRE_ENV_CREDENTIALS", "").lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
     # Some upstreams (notably Ollama's /v1 endpoint serving reasoning models like
     # gemma4/qwen3) stream the model's output in the non-standard `delta.reasoning`
     # field, leaving `delta.content` empty. OpenAI-compatible clients that only read
