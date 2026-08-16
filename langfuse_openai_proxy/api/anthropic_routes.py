@@ -407,6 +407,13 @@ async def create_message(
     # excludes cold model-load time; the cloud path keeps the total stream-open cap.
     guard_from_first_token = is_local_request(request, settings)
 
+    # Immediate 404 for an unknown physical model, and a generation slot with
+    # queue timeout (429), BEFORE the SSE response is committed — same rationale
+    # as the OpenAI /v1/chat/completions route. Claude Code surfaces a clean
+    # not_found_error / rate_limit_error instead of a stalled stream.
+    await service.validate_model(physical_model)
+    slot = await service.acquire_generation_slot(settings.ollama_queue_timeout)
+
     # Echo back the alias the client asked for, not the physical model name —
     # Claude Code's UI and cache key on the model field it sent.
     original_model = requested_model or physical_model
@@ -433,6 +440,7 @@ async def create_message(
                 host,
                 apply_max_tokens_floor=False,
                 guard_from_first_token=guard_from_first_token,
+                acquired_slot=slot,
             )
             chunk_iter = _gen_openai_chunks(openai_sse)
             translator = openai_to_anthropic_stream(
@@ -511,7 +519,8 @@ async def create_message(
         )
 
     openai_resp = await service.chat_completion(
-        credentials, chat_request, host, apply_max_tokens_floor=False
+        credentials, chat_request, host,
+        apply_max_tokens_floor=False, acquired_slot=slot,
     )
     anthro_resp = openai_to_anthropic_response(openai_resp, original_model=original_model)
     return JSONResponse(content=anthro_resp)

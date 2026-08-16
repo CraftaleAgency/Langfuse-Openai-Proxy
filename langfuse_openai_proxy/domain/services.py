@@ -451,6 +451,98 @@ def _ollama_native_base_url(upstream_base_url: str) -> str:
     return url
 
 
+# --- Ollama model catalog (shared, TTL-cached) ------------------------------ #
+#
+# Ollama's /api/tags lists every installed model under its fully-qualified
+# name (e.g. "fast-nt:latest"). Bare stems ("fast-nt") resolve on Ollama but
+# are NOT listed. The catalog carries both forms so callers can (a) reject
+# unknown models with an immediate 404 instead of queueing then failing, and
+# (b) expose bare aliases via /v1/models. Fail-open by design: if Ollama (or
+# its listing) can't be reached, validation is skipped — a catalog outage
+# must never take down generation.
+
+_MODEL_CATALOG_TTL_SECONDS = 30.0
+# native_base_url -> (fetched_at_monotonic, names or None). None is cached too,
+# so a down Ollama isn't hammered once per request during its outage.
+_model_catalog_cache: dict[str, tuple[float, set[str] | None]] = {}
+
+
+def reset_model_catalog() -> None:
+    """Drop the cached model catalog. Tests call this between cases."""
+    _model_catalog_cache.clear()
+
+
+def _catalog_names(payload: dict) -> set[str]:
+    """Build the accepted-name set from an /api/tags payload.
+
+    Each listed model contributes its full name ("fast-nt:latest") and, when
+    tagged, its bare stem ("fast-nt") — Ollama resolves both.
+    """
+    names: set[str] = set()
+    for entry in payload.get("models") or []:
+        name = entry.get("name") or entry.get("model") or ""
+        if not name:
+            continue
+        names.add(name)
+        stem = name.rsplit(":", 1)[0]
+        if stem and stem != name:
+            names.add(stem)
+    return names
+
+
+async def get_ollama_model_catalog(native_base_url: str) -> set[str] | None:
+    """Return the set of model names Ollama will accept (TTL-cached).
+
+    None means "unknown" (Ollama unreachable / listing failed) — callers
+    must fail open.
+    """
+    now = time.monotonic()
+    cached = _model_catalog_cache.get(native_base_url)
+    if cached and (now - cached[0]) < _MODEL_CATALOG_TTL_SECONDS:
+        return cached[1]
+    http = get_http_client()
+    try:
+        resp = await http.get(f"{native_base_url}/api/tags", timeout=5)
+        resp.raise_for_status()
+        names: set[str] | None = _catalog_names(resp.json())
+    except Exception:
+        names = None
+    _model_catalog_cache[native_base_url] = (now, names)
+    return names
+
+
+class _GenerationSlot:
+    """Idempotent release handle for one acquired Ollama generation-slot.
+
+    Routes acquire before building a StreamingResponse (so a queue timeout
+    can surface as a real HTTP 429 instead of dying mid-SSE, after headers
+    commit) and hand the slot to the generator, which releases it in its
+    finally. Release is idempotent so a defensive route-level release can't
+    double-free the semaphore.
+    """
+
+    __slots__ = ("_sem", "_released")
+
+    def __init__(self, sem: asyncio.Semaphore):
+        self._sem = sem
+        self._released = False
+
+    def belongs_to(self, sem: asyncio.Semaphore | None) -> bool:
+        """True iff this slot was acquired from the given semaphore.
+
+        Guards against a stale slot handed in across a test-time
+        reset_ollama_concurrency() — releasing into a dead semaphore would
+        corrupt the fresh one's accounting.
+        """
+        return self._sem is sem
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        self._sem.release()
+
+
 def _extract_output_text(response_data: dict) -> str:
     """Extract readable text from Responses API output for Langfuse tracing."""
     texts = []
@@ -778,6 +870,51 @@ class TracingService:
         long-lived uvicorn loop owns the semaphore for the whole process)."""
         cls._ollama_concurrency_sem = None
 
+    async def validate_model(self, model: str) -> None:
+        """Reject unknown models with an immediate 404, before queueing.
+
+        Ollama returns an instant 404 for a name it doesn't know, but the
+        proxy used to only discover that AFTER acquiring the generation slot
+        and issuing the upstream call — so an unknown model queued silently
+        behind any in-flight generation (30-65s) before failing, and a
+        failure inside the slot-holding try surfaced as a 500. MaCreo's
+        "infinite hang" report was exactly this. Checking the cached
+        /api/tags catalog first turns that into an immediate not_found_error.
+        Fail-open: catalog unavailable → no rejection (Ollama itself will
+        still 404, now quickly, once the request reaches it).
+        """
+        catalog = await get_ollama_model_catalog(
+            _ollama_native_base_url(self._upstream_base_url)
+        )
+        if catalog is None or model in catalog:
+            return
+        raise UpstreamError(
+            f"model '{model}' not found on this server (see GET /v1/models)",
+            status_code=404,
+        )
+
+    async def acquire_generation_slot(self, timeout: float) -> _GenerationSlot | None:
+        """Acquire one Ollama generation slot with a queue timeout.
+
+        Returns None when limiting is disabled. Raises UpstreamError 429 when
+        the slot isn't free within ``timeout`` seconds — the caller resends
+        rather than hanging silently behind an in-flight 30-65s generation.
+        The wait instruction lives in the message (deliberately no
+        Retry-After header): clients log bodies, headers less so.
+        """
+        sem = type(self)._ollama_concurrency_sem
+        if sem is None:
+            return None
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=timeout)
+        except asyncio.TimeoutError:
+            raise UpstreamError(
+                "model server busy — generation queue full; "
+                f"wait {int(timeout)}s and resend the request",
+                status_code=429,
+            ) from None
+        return _GenerationSlot(sem)
+
     def __init__(
         self,
         langfuse_client_factory: type,
@@ -837,6 +974,7 @@ class TracingService:
         host: str,
         apply_max_tokens_floor: bool = True,
         reasoning_as_content: bool | None = None,
+        acquired_slot: "_GenerationSlot | None" = None,
     ) -> dict:
         """Execute non-streaming chat completion with Langfuse tracing."""
         # Per-request override (X-Reasoning-As-Content header) wins over the
@@ -879,13 +1017,17 @@ class TracingService:
 
         # Hold one of the limited Ollama generation slots for the whole upstream
         # generation so two requests can't overlap on the 12GB GPU (which would
-        # force an eviction/reload storm). Placed after generation.start_observation
-        # (the last setup step that can throw) so an exception there can't leak a
-        # slot; both routing branches' finally blocks release it. No-op when the
-        # concurrency limit is disabled (<=0). See __init__ for the full rationale.
+        # force an eviction/reload storm). The slot is normally acquired by the
+        # ROUTE (acquire_generation_slot, with a queue timeout → 429) before
+        # this method runs; when one is handed in we only release it (the
+        # _GenerationSlot release is idempotent, so the route's defensive
+        # release can't double-free). Direct callers (tests, library use)
+        # acquire here as before.
         _sem = type(self)._ollama_concurrency_sem
-        if _sem is not None:
+        _slot = acquired_slot if acquired_slot is not None and acquired_slot.belongs_to(_sem) else None
+        if _sem is not None and _slot is None:
             await _sem.acquire()
+            _slot = _GenerationSlot(_sem)
         # Route to Ollama's native /api/chat when the caller explicitly
         # requests thinking control — the OpenAI-compat /v1 endpoint
         # silently ignores `think` and lets reasoning models burn the
@@ -916,8 +1058,8 @@ class TracingService:
                 generation.end()
                 raise
             finally:
-                if _sem is not None:
-                    _sem.release()
+                if _slot is not None:
+                    _slot.release()
                 _schedule_flush(lf)
             return data
 
@@ -949,8 +1091,8 @@ class TracingService:
             generation.end()
             raise
         finally:
-            if _sem is not None:
-                _sem.release()
+            if _slot is not None:
+                _slot.release()
             _schedule_flush(lf)
 
         data = response.model_dump()
@@ -1397,6 +1539,7 @@ class TracingService:
         reasoning_as_content: bool | None = None,
         *,
         guard_from_first_token: bool = False,
+        acquired_slot: "_GenerationSlot | None" = None,
     ) -> AsyncGenerator[str, None]:
         """Execute streaming chat completion with Langfuse tracing.
 
@@ -1437,13 +1580,16 @@ class TracingService:
 
         # Hold one of the limited Ollama generation slots for the whole upstream
         # stream (across yields) so two generations can't overlap on the 12GB
-        # GPU. Released in each routing branch's finally — including the
-        # aclose→GeneratorExit path the shim's translator triggers when it
-        # breaks on finish_reason. No-op when concurrency limiting is disabled.
-        # See chat_completion() / __init__ for the full rationale.
+        # GPU. The slot is now acquired by the ROUTE (acquire_generation_slot)
+        # before the StreamingResponse is built, so a queue timeout surfaces as
+        # a real HTTP 429 instead of a hang after SSE headers commit. This
+        # generator only releases it (idempotently). Kept for direct callers
+        # (tests, library use): when no slot is handed in, acquire here.
         _sem = type(self)._ollama_concurrency_sem
-        if _sem is not None:
+        _slot = acquired_slot if acquired_slot is not None and acquired_slot.belongs_to(_sem) else None
+        if _sem is not None and _slot is None:
             await _sem.acquire()
+            _slot = _GenerationSlot(_sem)
         # Native routing for the same reason as the non-streaming path —
         # Ollama's /v1 endpoint silently ignores `think` and lets reasoning
         # models emit on `delta.reasoning` with empty `delta.content`. See
@@ -1484,8 +1630,8 @@ class TracingService:
                 generation.update(level="ERROR", status_message=str(e))
                 raise
             finally:
-                if _sem is not None:
-                    _sem.release()
+                if _slot is not None:
+                    _slot.release()
                 # The shim's translator breaks on finish_reason and aclose()s
                 # this generator, throwing GeneratorExit into the yield above
                 # (BaseException, so the except above doesn't catch it; only
@@ -1658,8 +1804,8 @@ class TracingService:
             generation.update(level="ERROR", status_message=str(e))
             raise
         finally:
-            if _sem is not None:
-                _sem.release()
+            if _slot is not None:
+                _slot.release()
             # Record output BEFORE end(), in finally. See the native-stream path
             # for the full rationale: reasoning-aware clients (the Anthropic
             # shim's translator) break on finish_reason and aclose() this

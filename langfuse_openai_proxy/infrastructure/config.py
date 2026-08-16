@@ -235,6 +235,12 @@ class Settings:
     # Mirrored at the Ollama layer by OLLAMA_MAX_LOADED_MODELS=1, which also
     # protects direct-localhost callers that bypass this proxy entirely.
     ollama_concurrency: int = int(os.environ.get("OLLAMA_CONCURRENCY", "1") or "1")
+    # How long a request may wait for a free Ollama generation slot before the
+    # proxy answers 429 (rate_limit_error, body says how long to wait) instead
+    # of hanging silently behind an in-flight 30-65s generation. Default 45s
+    # keeps a queued request inside Cloudflare's ~100s edge ceiling even when
+    # it eventually gets the slot. 0 = wait forever (previous behavior).
+    ollama_queue_timeout: float = float(os.environ.get("OLLAMA_QUEUE_TIMEOUT", "45") or "45")
     # Comma-separated incoming Host values (e.g. "localhost:8000,127.0.0.1:8000")
     # identifying direct/local callers. For these, the streaming generation guard
     # resets on the first emitted token (so a cold ~88s model load doesn't eat

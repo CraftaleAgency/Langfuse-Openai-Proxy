@@ -47,6 +47,17 @@ class FakeTracingService:
         self.behavior = behavior
         self.captured_requests: list[ChatRequest] = []
         self.captured_apply_floor: list[bool] = []
+        self.captured_slots: list[Any] = []
+
+    async def validate_model(self, model: str) -> None:
+        # Fake catalog accepts everything — the real one 404s unknown names.
+        return None
+
+    async def acquire_generation_slot(self, timeout: float) -> None:
+        # Fake: limiting is "disabled" in unit tests — routes must treat a
+        # None slot as the no-op case (real service returns None when
+        # ollama_concurrency<=0).
+        return None
 
     async def chat_completion(
         self,
@@ -54,9 +65,11 @@ class FakeTracingService:
         request: ChatRequest,
         host: str,
         apply_max_tokens_floor: bool = True,
+        acquired_slot: Any = None,
     ) -> dict[str, Any]:
         self.captured_requests.append(request)
         self.captured_apply_floor.append(apply_max_tokens_floor)
+        self.captured_slots.append(acquired_slot)
         if self.behavior == "empty":
             # Model returned no content and no tool calls.
             return {
@@ -132,6 +145,7 @@ class FakeTracingService:
         apply_max_tokens_floor: bool = True,
         *,
         guard_from_first_token: bool = False,
+        acquired_slot: Any = None,
     ) -> AsyncIterator[str]:
         self.captured_requests.append(request)
         self.captured_apply_floor.append(apply_max_tokens_floor)

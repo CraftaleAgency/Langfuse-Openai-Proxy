@@ -96,11 +96,29 @@ async def list_models(
     x_langfuse_public_key: str | None = Header(None, alias="X-Langfuse-Public-Key"),
     settings: Settings = Depends(get_settings),
 ):
-    """Proxy model list from upstream. Requires authentication."""
+    """Proxy model list from upstream, adding Ollama's bare-name aliases.
+
+    Ollama's /v1/models only lists fully-qualified names (e.g. fast-nt:latest)
+    while Ollama itself happily resolves the bare stem (fast-nt). Clients that
+    hardcode a bare name then see a "model" in the list that looks absent, and
+    can't validate their config against the listing. Add each listed model's
+    bare stem as a sibling entry so the advertised surface matches what the
+    server actually accepts.
+    """
     parse_credentials(authorization, x_langfuse_public_key, request.query_params.get("langfuse_pk"))
     openai = create_openai_client(settings.upstream_base_url, settings.upstream_api_key)
     models = await openai.models.list()
-    return models.model_dump()
+    data = models.model_dump()
+
+    seen = {m.get("id") for m in data.get("data") or []}
+    for m in data.get("data") or []:
+        mid = m.get("id") or ""
+        stem = mid.rsplit(":", 1)[0]
+        # Owned/created is preserved so the alias sorts with its origin.
+        if stem and stem != mid and stem not in seen:
+            data["data"].append({**m, "id": stem})
+            seen.add(stem)
+    return data
 
 
 @router.get("/v1/models/{model}")
@@ -182,6 +200,14 @@ async def chat_completions(
         model=model, messages=messages, stream=stream, extra_params=extra_params
     )
 
+    # Reject unknown models (immediate 404) and take a generation slot with a
+    # queue timeout (429) BEFORE building the StreamingResponse — once SSE
+    # headers are committed, an error can only be an in-stream event, and
+    # clients showed that as an "infinite hang". UpstreamError raised here is
+    # mapped to a clean JSON error by the registered handler.
+    await tracing_service.validate_model(model)
+    slot = await tracing_service.acquire_generation_slot(settings.ollama_queue_timeout)
+
     if stream:
         return StreamingResponse(
             tracing_service.stream_chat_completion(
@@ -190,14 +216,25 @@ async def chat_completions(
                 host,
                 reasoning_as_content=reasoning_override,
                 guard_from_first_token=is_local_request(request, settings),
+                acquired_slot=slot,
             ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    return await tracing_service.chat_completion(
-        credentials, chat_request, host, reasoning_as_content=reasoning_override
-    )
+    try:
+        return await tracing_service.chat_completion(
+            credentials, chat_request, host,
+            reasoning_as_content=reasoning_override,
+            acquired_slot=slot,
+        )
+    except Exception:
+        # The generator releases its slot in finally; this defensive release is
+        # idempotent and covers the impossible case of the acquire path itself
+        # failing between slot grant and handoff.
+        if slot is not None:
+            slot.release()
+        raise
 
 
 @router.post("/v1/embeddings")
@@ -224,6 +261,9 @@ async def embeddings(
     embedding_request = EmbeddingRequest(
         model=body.get("model", ""), input=body.get("input", []), extra_params=extra_params
     )
+
+    # Immediate 404 for unknown models — same rationale as chat_completions.
+    await tracing_service.validate_model(body.get("model", ""))
 
     return await tracing_service.embedding(credentials, embedding_request, host)
 
@@ -252,6 +292,9 @@ async def responses(
     responses_request = ResponsesRequest(
         model=model, input=input_data, stream=stream, extra_params=extra_params
     )
+
+    # Immediate 404 for unknown models — same rationale as chat_completions.
+    await tracing_service.validate_model(model)
 
     if stream:
         return StreamingResponse(
