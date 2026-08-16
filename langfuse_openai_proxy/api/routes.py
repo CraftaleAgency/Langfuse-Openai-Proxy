@@ -104,7 +104,7 @@ def _enforce_env_credentials(credentials: Credentials, settings: Settings) -> No
     if (
         credentials.secret_key != settings.langfuse_secret_key
         or credentials.public_key != settings.langfuse_public_key
-    ):
+    ) and settings.extra_authorized_keys.get(credentials.public_key) != credentials.secret_key:
         raise InvalidCredentialsError("Invalid Langfuse credentials")
 
 

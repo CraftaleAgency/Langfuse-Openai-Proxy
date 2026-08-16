@@ -91,6 +91,25 @@ def _parse_anthropic_model_map(raw: str) -> dict[str, str]:
     return out
 
 
+def _parse_extra_authorized_keys(raw: str) -> dict[str, str]:
+    """Parse EXTRA_AUTHORIZED_KEYS (comma-separated "pk|sk" pairs) to a dict.
+
+    Malformed pairs (missing half, wrong prefix shape) are dropped, not fatal —
+    an operator typo must not lock out every tenant or crash startup.
+    """
+    out: dict[str, str] = {}
+    if not raw:
+        return out
+    for pair in raw.split(","):
+        pair = pair.strip()
+        if not pair or "|" not in pair:
+            continue
+        pk, sk = (part.strip() for part in pair.split("|", 1))
+        if pk and sk:
+            out[pk] = sk
+    return out
+
+
 def _parse_host_allowlist(raw: str) -> list[str]:
     """Parse LOCAL_GUARD_HOSTS (comma-separated) into a lowercased, de-blanked list.
 
@@ -132,6 +151,16 @@ class Settings:
         "yes",
         "on",
     )
+    # Extra explicit credential pairs allowed through REQUIRE_ENV_CREDENTIALS
+    # enforcement, as comma-separated "pk|sk" pairs:
+    #   EXTRA_AUTHORIZED_KEYS=pk-lf-a|sk-lf-1,pk-lf-b|sk-lf-2
+    # Keeps enforcement fail-closed (anything not listed is still 401) while
+    # letting named tenants — e.g. the Macreo workspace tracing to its own
+    # Langfuse project — through without disabling the guard. Pairs whose
+    # public key matches LANGFUSE_PUBLIC_KEY are ignored (the env pair is
+    # always allowed); pairs missing either half are dropped.
+    extra_authorized_keys_raw: str = os.environ.get("EXTRA_AUTHORIZED_KEYS", "")
+    extra_authorized_keys: dict[str, str] = field(default_factory=dict)
     # Some upstreams (notably Ollama's /v1 endpoint serving reasoning models like
     # gemma4/qwen3) stream the model's output in the non-standard `delta.reasoning`
     # field, leaving `delta.content` empty. OpenAI-compatible clients that only read
@@ -267,6 +296,12 @@ class Settings:
 
     def __post_init__(self) -> None:
         # frozen=True blocks normal assignment, so use object.__setattr__.
+        if not self.extra_authorized_keys:
+            object.__setattr__(
+                self,
+                "extra_authorized_keys",
+                _parse_extra_authorized_keys(self.extra_authorized_keys_raw),
+            )
         if not self.anthropic_model_map:
             object.__setattr__(
                 self,

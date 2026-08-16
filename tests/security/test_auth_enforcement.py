@@ -173,6 +173,95 @@ class TestEnvCredentialEnforcementUnit:
         assert r.status_code == 200
         assert r.json()["choices"][0]["message"]["content"] == "ok"
 
+    @pytest.fixture
+    def allowlist_app(self):
+        """Enforcement on + one extra authorized pair (EXTRA_AUTHORIZED_KEYS)."""
+        from langfuse_openai_proxy.api.app import create_app
+
+        app = create_app()
+        _override_settings(
+            app,
+            require_env_credentials=True,
+            langfuse_public_key="pk-lf-env-public",
+            langfuse_secret_key="sk-lf-env-secret",
+            extra_authorized_keys={"pk-lf-tenant": "sk-lf-tenant-secret"},
+        )
+
+        class _StubService:
+            async def validate_model(self, model):
+                return None
+
+            async def acquire_generation_slot(self, timeout):
+                return None
+
+            async def chat_completion(self, credentials, chat_request, host, **kw):
+                return {"choices": [{"message": {"content": "ok"}}]}
+
+        from langfuse_openai_proxy.api.dependencies import get_tracing_service
+
+        app.dependency_overrides[get_tracing_service] = lambda: _StubService()
+        return app
+
+    @pytest.fixture
+    async def allowlist_client(self, allowlist_app):
+        transport = httpx.ASGITransport(app=allowlist_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            yield ac
+
+    @pytest.mark.asyncio
+    async def test_extra_authorized_pair_passes(self, allowlist_client):
+        """A listed EXTRA_AUTHORIZED_KEYS pair clears the guard — named tenants
+        (Macreo workspace tracing to its own Langfuse project) stay working
+        under fail-closed enforcement."""
+        r = await allowlist_client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": "Bearer pk-lf-tenant|sk-lf-tenant-secret",
+                "Content-Type": "application/json",
+            },
+            json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_extra_pair_wrong_secret_still_401(self, allowlist_client):
+        """Right pk, wrong sk — the pair must match BOTH halves to pass."""
+        r = await allowlist_client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": "Bearer pk-lf-tenant|sk-lf-wrong",
+                "Content-Type": "application/json",
+            },
+            json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_unlisted_pair_still_401_with_allowlist(self, allowlist_client):
+        """Allowlisting one pair must not open the door to everything else."""
+        r = await allowlist_client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": "Bearer pk-lf-other|sk-lf-other",
+                "Content-Type": "application/json",
+            },
+            json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_env_pair_still_passes_with_allowlist(self, allowlist_client):
+        """The primary env pair keeps working alongside the allowlist."""
+        r = await allowlist_client.post(
+            "/v1/chat/completions",
+            headers={
+                "Authorization": "Bearer pk-lf-env-public|sk-lf-env-secret",
+                "Content-Type": "application/json",
+            },
+            json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r.status_code == 200
+
     @pytest.mark.asyncio
     async def test_embeddings_wrong_credentials_401(self, enforced_client):
         r = await enforced_client.post(
