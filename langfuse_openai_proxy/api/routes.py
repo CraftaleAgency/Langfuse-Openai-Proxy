@@ -16,7 +16,9 @@ from ..domain.models import (
     Credentials,
     EmbeddingRequest,
     ResponsesRequest,
+    merge_attribution,
     parse_combined_credentials,
+    sanitize_attribution,
 )
 from ..domain.services import TracingService
 from ..infrastructure.config import Settings
@@ -200,6 +202,33 @@ def _parse_reasoning_as_content(value: str | None) -> bool | None:
     return None
 
 
+
+def _parse_attribution(
+    body: dict,
+    x_trace_name: str | None,
+    x_session_id: str | None,
+    x_user_id: str | None,
+    x_tags: str | None,
+):
+    """Build optional TraceAttribution from X-Langfuse-* headers + body `langfuse`.
+
+    Body-level `langfuse` object overrides headers (both camelCase and
+    snake_case keys accepted). The `langfuse` key is removed from the body so
+    it is never forwarded upstream as a model parameter.
+    """
+    body_langfuse = body.pop("langfuse", None)
+    merged = merge_attribution(
+        {
+            "traceName": x_trace_name,
+            "sessionId": x_session_id,
+            "userId": x_user_id,
+            "tags": x_tags,
+        },
+        body_langfuse if isinstance(body_langfuse, dict) else None,
+    )
+    return sanitize_attribution(**merged)
+
+
 @router.post("/v1/chat/completions")
 async def chat_completions(
     request: Request,
@@ -207,6 +236,10 @@ async def chat_completions(
     x_langfuse_public_key: str | None = Header(None, alias="X-Langfuse-Public-Key"),
     x_langfuse_host: str | None = Header(None, alias="X-Langfuse-Host"),
     x_reasoning_as_content: str | None = Header(None, alias="X-Reasoning-As-Content"),
+    x_trace_name: str | None = Header(None, alias="X-Langfuse-Trace-Name"),
+    x_session_id: str | None = Header(None, alias="X-Langfuse-Session-Id"),
+    x_user_id: str | None = Header(None, alias="X-Langfuse-User-Id"),
+    x_tags: str | None = Header(None, alias="X-Langfuse-Tags"),
     tracing_service: TracingService = Depends(get_tracing_service),
     settings: Settings = Depends(get_settings),
 ):
@@ -224,6 +257,10 @@ async def chat_completions(
     model = body.get("model", "")
     messages = body.get("messages", [])
     stream = body.get("stream", False)
+
+    attribution = _parse_attribution(
+        body, x_trace_name, x_session_id, x_user_id, x_tags
+    )
 
     # Extract extra params (everything except model, messages, stream)
     extra_params = {k: v for k, v in body.items() if k not in ("model", "messages", "stream")}
@@ -249,6 +286,7 @@ async def chat_completions(
                 reasoning_as_content=reasoning_override,
                 guard_from_first_token=is_local_request(request, settings),
                 acquired_slot=slot,
+                attribution=attribution,
             ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -259,6 +297,7 @@ async def chat_completions(
             credentials, chat_request, host,
             reasoning_as_content=reasoning_override,
             acquired_slot=slot,
+            attribution=attribution,
         )
     except Exception:
         # The generator releases its slot in finally; this defensive release is

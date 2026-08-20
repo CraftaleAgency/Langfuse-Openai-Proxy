@@ -16,11 +16,18 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 import httpx
+from langfuse import propagate_attributes
 from openai import AsyncOpenAI
 
 from ..infrastructure.openai_client import get_http_client
 from .errors import UpstreamError
-from .models import ChatRequest, Credentials, EmbeddingRequest, ResponsesRequest
+from .models import (
+    ChatRequest,
+    Credentials,
+    EmbeddingRequest,
+    ResponsesRequest,
+    TraceAttribution,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -847,6 +854,42 @@ def _trace_output(content: str, tool_calls: dict) -> str:
     return "\n".join(parts)
 
 
+
+def _attribution_kwargs(attribution) -> dict | None:
+    """Map TraceAttribution to propagate_attributes kwargs (None = no-op)."""
+    if attribution is None:
+        return None
+    kwargs: dict = {}
+    if attribution.trace_name:
+        kwargs["trace_name"] = attribution.trace_name
+    if attribution.session_id:
+        kwargs["session_id"] = attribution.session_id
+    if attribution.user_id:
+        kwargs["user_id"] = attribution.user_id
+    if attribution.tags:
+        kwargs["tags"] = list(attribution.tags)
+    if attribution.metadata:
+        kwargs["metadata"] = dict(attribution.metadata)
+    return kwargs or None
+
+
+def _start_observation(lf, attribution, **observation_kwargs):
+    """Create a root generation, applying trace attribution when provided.
+
+    propagate_attributes must be active when the span is created so the
+    trace-level attributes (trace name, session/user ids, tags) attach to the
+    implicit root trace created by start_observation.
+    """
+    kwargs = _attribution_kwargs(attribution)
+    ctx = (
+        propagate_attributes(**kwargs)
+        if kwargs
+        else contextlib.nullcontext()
+    )
+    with ctx:
+        return lf.start_observation(**observation_kwargs)
+
+
 class TracingService:
     """Orchestrates LLM calls with Langfuse tracing.
 
@@ -975,6 +1018,7 @@ class TracingService:
         apply_max_tokens_floor: bool = True,
         reasoning_as_content: bool | None = None,
         acquired_slot: "_GenerationSlot | None" = None,
+        attribution: TraceAttribution | None = None,
     ) -> dict:
         """Execute non-streaming chat completion with Langfuse tracing."""
         # Per-request override (X-Reasoning-As-Content header) wins over the
@@ -1007,7 +1051,9 @@ class TracingService:
             host,
         )
 
-        generation = lf.start_observation(
+        generation = _start_observation(
+            lf,
+            attribution,
             name="chat-completion",
             as_type="generation",
             model=request.model,
@@ -1540,6 +1586,7 @@ class TracingService:
         *,
         guard_from_first_token: bool = False,
         acquired_slot: "_GenerationSlot | None" = None,
+        attribution: TraceAttribution | None = None,
     ) -> AsyncGenerator[str, None]:
         """Execute streaming chat completion with Langfuse tracing.
 
@@ -1570,7 +1617,9 @@ class TracingService:
             host,
         )
 
-        generation = lf.start_observation(
+        generation = _start_observation(
+            lf,
+            attribution,
             name="chat-completion",
             as_type="generation",
             model=request.model,
