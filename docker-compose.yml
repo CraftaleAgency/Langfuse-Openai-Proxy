@@ -1,7 +1,7 @@
 services:
-  langfuse-openai-proxy:
+  langfuse-proxy:
     build: .
-    container_name: langfuse-openai-proxy
+    container_name: langfuse-proxy
     restart: unless-stopped
     deploy:
       resources:
