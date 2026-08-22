@@ -105,6 +105,11 @@ def _build_tracing_service(settings: Settings) -> TracingService:
         upstream_api_key=settings.upstream_api_key,
         reasoning_as_content=False,
         max_tokens_floor=None,
+        # Per-model context defaults (NUM_CTX_MAP) apply here too: Claude Code
+        # system prompts + tool manifests are exactly the large payloads the
+        # map exists for, and the shim's physical models (qwen3.5:9b ...) have
+        # no baked num_ctx.
+        num_ctx_map=settings.num_ctx_map,
         max_generation_seconds=settings.max_generation_seconds,
     )
 

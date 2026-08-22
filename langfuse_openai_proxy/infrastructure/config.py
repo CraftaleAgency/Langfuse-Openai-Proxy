@@ -122,6 +122,68 @@ def _parse_host_allowlist(raw: str) -> list[str]:
     return [h.strip().lower() for h in raw.split(",") if h.strip()]
 
 
+def _parse_num_ctx_map(raw: str) -> dict[str, int]:
+    """Parse a `NUM_CTX_MAP` env value into a {model: num_ctx} dict.
+
+    Format: comma-separated ``model:num_ctx`` pairs where the model name keeps
+    its own colon tag (``qwen3.5:9b:131072`` → ``{"qwen3.5:9b": 131072}``).
+    The value is taken from the LAST colon segment so the model name may
+    contain one; entries whose tail isn't a positive integer within the
+    1..1_000_000 range are dropped, not fatal — an operator typo (extra digit)
+    must never break startup or size a runner's KV cache into a GPU OOM.
+    """
+    out: dict[str, int] = {}
+    if not raw:
+        return out
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry or ":" not in entry:
+            continue
+        model, _, value = entry.rpartition(":")
+        model = model.strip()
+        value = value.strip()
+        if model and value.isdigit() and 0 < int(value) <= 1_000_000:
+            out[model] = int(value)
+    return out
+
+
+def _parse_model_alias(raw: str) -> dict[str, str]:
+    """Parse a `MODEL_ALIAS` env value into an {alias: target} dict.
+
+    Format: comma-separated ``alias:target`` pairs where BOTH sides are model
+    names that may each carry their own ``:tag`` — e.g.
+    ``qwythos:9b:qwen3.5:9b`` → ``{"qwythos:9b": "qwen3.5:9b"}``. Because the
+    separator colon is ambiguous, the split is chosen as the first colon
+    position where the left side is a bare stem (no colon) or a tagged name
+    (exactly one colon) AND the right side is a tagged name (exactly one
+    colon) — both non-empty. Anything else is dropped, not fatal.
+
+    Limits (by design): a bare-STEM target is not expressible (targets must
+    carry a tag), and a 3-part entry always parses as ``a → b:c`` — write
+    tags on both sides to avoid ambiguity. Resolution is single-level (no
+    chaining), so alias cycles cannot occur.
+    """
+    out: dict[str, str] = {}
+    if not raw:
+        return out
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry or entry.count(":") < 2:
+            continue
+        parts = entry.split(":")
+        # Try each internal split point: alias = parts[:i], target = parts[i:].
+        for i in range(1, len(parts)):
+            alias = ":".join(parts[:i])
+            target = ":".join(parts[i:])
+            if not alias or not target:
+                continue
+            if alias.count(":") > 1 or target.count(":") != 1:
+                continue
+            out[alias] = target
+            break
+    return out
+
+
 @dataclass(frozen=True)
 class Settings:
     """Application settings from environment variables."""
@@ -293,6 +355,24 @@ class Settings:
     # `local_guard_hosts` in __post_init__.
     local_guard_hosts_raw: str = os.environ.get("LOCAL_GUARD_HOSTS", "")
     local_guard_hosts: list[str] = field(default_factory=list)
+    # Per-model default context window for Ollama requests, comma-separated
+    # ``model:num_ctx`` pairs (``NUM_CTX_MAP=qwen3.5:9b:131072``). Injected as
+    # options.num_ctx ONLY when the caller didn't set one — an explicit client
+    # choice always wins, mirroring MAX_TOKENS_FLOOR's semantics. Lets a model
+    # with no baked num_ctx (falls back to the small OLLAMA_NUM_CTX server
+    # default) serve large agent prompts without a Modelfile re-bake.
+    # Parsed into `num_ctx_map` in __post_init__.
+    num_ctx_map_raw: str = os.environ.get("NUM_CTX_MAP", "")
+    num_ctx_map: dict[str, int] = field(default_factory=dict)
+    # Transition alias for renamed/retired models on the OpenAI chat path,
+    # comma-separated ``alias:target`` pairs where both sides may carry their
+    # own ``:tag`` (``MODEL_ALIAS=qwythos:9b:qwen3.5:9b``). The remap happens
+    # BEFORE validation/routing, so clients still configured with the old name
+    # keep working with zero changes; the response `model` field carries the
+    # resolved target (what Ollama actually served). Parsed into
+    # `model_aliases` in __post_init__.
+    model_alias_raw: str = os.environ.get("MODEL_ALIAS", "")
+    model_aliases: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         # frozen=True blocks normal assignment, so use object.__setattr__.
@@ -324,3 +404,7 @@ class Settings:
                 "local_guard_hosts",
                 _parse_host_allowlist(self.local_guard_hosts_raw),
             )
+        if not self.num_ctx_map:
+            object.__setattr__(self, "num_ctx_map", _parse_num_ctx_map(self.num_ctx_map_raw))
+        if not self.model_aliases:
+            object.__setattr__(self, "model_aliases", _parse_model_alias(self.model_alias_raw))

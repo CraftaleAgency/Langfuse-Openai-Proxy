@@ -141,6 +141,7 @@ async def list_models(
     data = models.model_dump()
 
     seen = {m.get("id") for m in data.get("data") or []}
+    entries_by_id = {m.get("id"): m for m in data.get("data") or []}
     for m in data.get("data") or []:
         mid = m.get("id") or ""
         stem = mid.rsplit(":", 1)[0]
@@ -148,6 +149,13 @@ async def list_models(
         if stem and stem != mid and stem not in seen:
             data["data"].append({**m, "id": stem})
             seen.add(stem)
+    # MODEL_ALIAS transition names are accepted by the chat route (remapped to
+    # their target before routing), so advertise them alongside their target —
+    # otherwise a config-validating client sees its configured name as missing.
+    for alias, target in settings.model_aliases.items():
+        if alias not in seen and target in entries_by_id:
+            data["data"].append({**entries_by_id[target], "id": alias})
+            seen.add(alias)
     return data
 
 
@@ -255,6 +263,15 @@ async def chat_completions(
 
     body = await request.json()
     model = body.get("model", "")
+    # Transition alias (MODEL_ALIAS="old:tag:new:tag"): remap retired names to
+    # their replacement BEFORE validation/routing so clients still configured
+    # with the old name keep working unchanged. The response `model` field
+    # carries the resolved target (what Ollama actually served), because the
+    # upstream sees — and echoes — the resolved name. Guarded on str: a
+    # non-string `model` (list/dict from a malformed body) must fall through
+    # to the normal 404/validation path, not TypeError into a 500.
+    if isinstance(model, str):
+        model = settings.model_aliases.get(model, model)
     messages = body.get("messages", [])
     stream = body.get("stream", False)
 
@@ -278,6 +295,18 @@ async def chat_completions(
     slot = await tracing_service.acquire_generation_slot(settings.ollama_queue_timeout)
 
     if stream:
+        # Open the /v1 upstream stream BEFORE the SSE headers commit, so an
+        # upstream rejection (e.g. prompt+tools exceeding the runner's context)
+        # answers a real HTTP 400 JSON error instead of aborting the
+        # chunked response mid-stream (which Cloudflare renders as a 520).
+        # Native-routed requests return None here and open inside their
+        # generator as before. On failure the slot we hold must go back.
+        try:
+            preopened = await tracing_service.open_v1_stream(chat_request)
+        except Exception:
+            if slot is not None:
+                slot.release()
+            raise
         return StreamingResponse(
             tracing_service.stream_chat_completion(
                 credentials,
@@ -287,6 +316,7 @@ async def chat_completions(
                 guard_from_first_token=is_local_request(request, settings),
                 acquired_slot=slot,
                 attribution=attribution,
+                preopened_stream=preopened,
             ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},

@@ -23,6 +23,8 @@ services:
       - EXTRA_AUTHORIZED_KEYS=${EXTRA_AUTHORIZED_KEYS:-}
       - REASONING_AS_CONTENT=${REASONING_AS_CONTENT:-false}
       - MAX_TOKENS_FLOOR=${MAX_TOKENS_FLOOR:-}
+      - NUM_CTX_MAP=${NUM_CTX_MAP:-}
+      - MODEL_ALIAS=${MODEL_ALIAS:-}
       - ANTHROPIC_SHIM_ENABLED=${ANTHROPIC_SHIM_ENABLED:-true}
       - ANTHROPIC_MODEL_MAP=${ANTHROPIC_MODEL_MAP:-claude-3-haiku-*:qwen-haiku:4b,claude-3-5-haiku-*:qwen-haiku:4b,claude-haiku-*:qwen-haiku:4b,claude-3-sonnet-*:qwythos:9b,claude-3-5-sonnet-*:qwythos:9b,claude-3-7-sonnet-*:qwythos:9b,claude-sonnet-*:qwythos:9b,claude-3-opus-*:deepseek-coder-v2:16b-lite-instruct-q4_K_M,claude-opus-*:deepseek-coder-v2:16b-lite-instruct-q4_K_M}
       - ANTHROPIC_DEFAULT_MODEL=${ANTHROPIC_DEFAULT_MODEL:-qwythos:9b}

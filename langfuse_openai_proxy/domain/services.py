@@ -17,7 +17,7 @@ from typing import Any
 
 import httpx
 from langfuse import propagate_attributes
-from openai import AsyncOpenAI
+from openai import APIStatusError, AsyncOpenAI
 
 from ..infrastructure.openai_client import get_http_client
 from .errors import UpstreamError
@@ -444,6 +444,76 @@ def _apply_max_tokens_floor(extra_params: dict | None, floor: int | None) -> dic
     if current is None or (isinstance(current, int) and current < floor):
         out["max_tokens"] = floor
     return out
+
+
+def _apply_num_ctx_default(
+    model: str, extra_params: dict | None, num_ctx_map: dict[str, int] | None
+) -> dict:
+    """Inject `options.num_ctx` for models listed in NUM_CTX_MAP.
+
+    Models without a baked num_ctx fall back to the server-wide
+    OLLAMA_NUM_CTX (small — 4096/8192/16384), so a large agent prompt
+    (system + tool schemas) blows past the runner's context and Ollama
+    answers a hard 400 exceed_context_size_error. With a per-model default
+    configured, such requests carry options.num_ctx explicitly and Ollama
+    sizes the runner's KV cache for it. Caller-provided context (either a
+    bare `num_ctx` or nested `options.num_ctx`) ALWAYS wins — this is a
+    default, not a floor. Mirrors _apply_max_tokens_floor's semantics.
+    """
+    out = dict(extra_params) if extra_params else {}
+    options = out.get("options")
+    options = {} if not isinstance(options, dict) else dict(options)
+    bare = out.get("num_ctx")
+    if isinstance(bare, int) and "num_ctx" not in options:
+        # A bare top-level num_ctx is honored by neither path downstream —
+        # Ollama /v1 drops unknown body fields and the native body builder
+        # reads only options. Normalize it into options so caller intent
+        # actually takes effect (and the map default correctly defers to it).
+        options["num_ctx"] = bare
+        out.pop("num_ctx", None)
+        out["options"] = options
+        return out
+    if "num_ctx" in out or "num_ctx" in options:
+        return out
+    if not num_ctx_map or model not in num_ctx_map:
+        return out
+    options["num_ctx"] = num_ctx_map[model]
+    out["options"] = options
+    return out
+
+
+def _extract_upstream_error_message(exc: APIStatusError) -> str:
+    """Pull the human-readable cause out of an openai.APIStatusError.
+
+    Ollama's OpenAI-compat layer nests its error as a JSON *string* inside
+    error.message (double-encoded), so plain str(exc) buries the useful text
+    ("request (N tokens) exceeds the available context size") inside quoting
+    noise. Try, in order: e.body.error.message, the JSON-decoded inner
+    message, then str(exc) truncated.
+    """
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict):
+            msg = err.get("message")
+            if isinstance(msg, str) and msg:
+                # Ollama nests its own error JSON as a *string* inside
+                # error.message, itself carrying {"error": {"message": ...}} —
+                # decode one level and accept the message at either depth.
+                with contextlib.suppress(json.JSONDecodeError, ValueError):
+                    inner = json.loads(msg)
+                    if isinstance(inner, dict):
+                        inner_err = inner.get("error")
+                        if isinstance(inner_err, dict) and isinstance(
+                            inner_err.get("message"), str
+                        ):
+                            return inner_err["message"]
+                        if isinstance(inner.get("message"), str):
+                            return inner["message"]
+                return msg
+        if isinstance(body.get("message"), str):
+            return body["message"]
+    return str(exc)[:500]
 
 
 def _ollama_native_base_url(upstream_base_url: str) -> str:
@@ -966,6 +1036,7 @@ class TracingService:
         upstream_api_key: str,
         reasoning_as_content: bool = False,
         max_tokens_floor: int | None = None,
+        num_ctx_map: dict[str, int] | None = None,
         chat_think_off: bool = False,
         strip_thinking_tags: bool = True,
         max_generation_seconds: float = 110.0,
@@ -983,6 +1054,9 @@ class TracingService:
         # don't burn their entire (small) budget on hidden thinking. See
         # Settings.max_tokens_floor.
         self._max_tokens_floor = max_tokens_floor
+        # Per-model default options.num_ctx (NUM_CTX_MAP) injected when the
+        # caller didn't set one. See _apply_num_ctx_default().
+        self._num_ctx_map = num_ctx_map or {}
         # When True, chat requests with no explicit `think` default to think=False
         # (routed via native /api/chat) for concise output. See Settings.chat_think_off.
         self._chat_think_off = chat_think_off
@@ -1037,6 +1111,11 @@ class TracingService:
             request.extra_params = _apply_max_tokens_floor(
                 request.extra_params, self._max_tokens_floor
             )
+        # Per-model default num_ctx (NUM_CTX_MAP) — same default-not-floor
+        # contract, applied before routing so both native and /v1 paths see it.
+        request.extra_params = _apply_num_ctx_default(
+            request.model, request.extra_params, self._num_ctx_map
+        )
 
         # When chat_think_off is enabled and the caller didn't set `think`,
         # default to think=False so the request routes through native /api/chat
@@ -1132,6 +1211,17 @@ class TracingService:
                 },
             )
             generation.end()
+        except APIStatusError as e:
+            # Ollama /v1 rejected the request body itself (most commonly
+            # prompt+tools exceeding the runner's context). Convert to
+            # UpstreamError with the upstream status so the client gets a
+            # real 400 carrying Ollama's message instead of an unhandled
+            # the raw openai exception escaping as a 500.
+            msg = _extract_upstream_error_message(e)
+            generation.update(level="ERROR", status_message=msg)
+            generation.end()
+            status = int(getattr(e, "status_code", 400) or 400)
+            raise UpstreamError(f"ollama /v1 {status}: {msg}", status_code=status) from e
         except Exception as e:
             generation.update(level="ERROR", status_message=str(e))
             generation.end()
@@ -1576,6 +1666,55 @@ class TracingService:
 
         yield "data: [DONE]\n\n"
 
+    async def open_v1_stream(self, request: ChatRequest, apply_max_tokens_floor: bool = True):
+        """Open the /v1 (OpenAI-compat) upstream stream EAGERLY, before headers.
+
+        Streaming routes call this BEFORE building the StreamingResponse, so an
+        upstream rejection (openai.APIStatusError — e.g. prompt+tools larger
+        than the runner's context) surfaces as a real HTTP 400 JSON error.
+        Previously create() lived inside the SSE generator: once the 200 +
+        text/event-stream headers were committed, the only way out was an
+        aborted connection mid-chunked-response, which Cloudflare renders as
+        a 520 (the 2026-08-22 openclaw incident).
+
+        Applies the SAME request defaults as stream_chat_completion() (each
+        idempotent) so the native-vs-/v1 routing decision made here is exactly
+        the one the generator reaches later. Returns None when the request
+        routes to Ollama's native /api/chat — that path opens its own
+        connection inside its generator and its errors already raise
+        UpstreamError. Raises UpstreamError(400) on upstream rejection; the
+        ROUTE is then responsible for releasing the acquired generation slot.
+        """
+        if apply_max_tokens_floor:
+            request.extra_params = _apply_max_tokens_floor(
+                request.extra_params, self._max_tokens_floor
+            )
+        request.extra_params = _apply_num_ctx_default(
+            request.model, request.extra_params, self._num_ctx_map
+        )
+        if self._chat_think_off and "think" not in (request.extra_params or {}):
+            request.extra_params = dict(request.extra_params or {})
+            request.extra_params["think"] = False
+        if _wants_ollama_native(request.extra_params):
+            return None
+        kwargs = dict(request.extra_params or {})
+        # Mirror the generator's create call exactly (incl. include_usage) so
+        # the pre-opened stream is indistinguishable from a self-opened one.
+        so = dict(kwargs.get("stream_options") or {})
+        so.setdefault("include_usage", True)
+        kwargs["stream_options"] = so
+        try:
+            return await self._openai.chat.completions.create(
+                model=request.model,
+                messages=request.messages,
+                stream=True,
+                extra_body=kwargs,
+            )
+        except APIStatusError as e:
+            msg = _extract_upstream_error_message(e)
+            status = int(getattr(e, "status_code", 400) or 400)
+            raise UpstreamError(f"ollama /v1 {status}: {msg}", status_code=status) from e
+
     async def stream_chat_completion(
         self,
         credentials: Credentials,
@@ -1587,10 +1726,15 @@ class TracingService:
         guard_from_first_token: bool = False,
         acquired_slot: "_GenerationSlot | None" = None,
         attribution: TraceAttribution | None = None,
+        preopened_stream=None,
     ) -> AsyncGenerator[str, None]:
         """Execute streaming chat completion with Langfuse tracing.
 
         Yields SSE-formatted chunks. Collects content for tracing after stream ends.
+
+        ``preopened_stream``: a /v1 stream already opened by the route via
+        open_v1_stream() so upstream 400s happen before SSE headers commit.
+        None means "open inside" (direct callers, tests, native routing).
         """
         # Per-request override (X-Reasoning-As-Content header) wins over the
         # global default; None keeps Settings.reasoning_as_content.
@@ -1603,6 +1747,11 @@ class TracingService:
             request.extra_params = _apply_max_tokens_floor(
                 request.extra_params, self._max_tokens_floor
             )
+        # Per-model default num_ctx — same as chat_completion(); idempotent, so
+        # safe even when open_v1_stream already applied it to this request.
+        request.extra_params = _apply_num_ctx_default(
+            request.model, request.extra_params, self._num_ctx_map
+        )
 
         # When chat_think_off is enabled and the caller didn't set `think`,
         # default to think=False so the request routes through native /api/chat
@@ -1611,22 +1760,6 @@ class TracingService:
             request.extra_params = dict(request.extra_params or {})
             request.extra_params["think"] = False
 
-        lf = self._create_langfuse(
-            credentials.public_key,
-            credentials.secret_key,
-            host,
-        )
-
-        generation = _start_observation(
-            lf,
-            attribution,
-            name="chat-completion",
-            as_type="generation",
-            model=request.model,
-            input=request.messages,
-            metadata={"stream": True},
-        )
-
         # Hold one of the limited Ollama generation slots for the whole upstream
         # stream (across yields) so two generations can't overlap on the 12GB
         # GPU. The slot is now acquired by the ROUTE (acquire_generation_slot)
@@ -1634,11 +1767,43 @@ class TracingService:
         # a real HTTP 429 instead of a hang after SSE headers commit. This
         # generator only releases it (idempotently). Kept for direct callers
         # (tests, library use): when no slot is handed in, acquire here.
+        # Acquired BEFORE the langfuse setup below so that setup failure can
+        # release it (the generator body runs after SSE headers commit, where
+        # the route's defensive except can no longer help).
         _sem = type(self)._ollama_concurrency_sem
         _slot = acquired_slot if acquired_slot is not None and acquired_slot.belongs_to(_sem) else None
         if _sem is not None and _slot is None:
             await _sem.acquire()
             _slot = _GenerationSlot(_sem)
+
+        # These two setup calls run inside the SSE generator — i.e. after the
+        # 200 + text/event-stream headers are committed. If either raises,
+        # release the held slot AND close the route's pre-opened upstream
+        # stream before re-raising; the inner try/finally blocks further down
+        # only cover their own bodies, not this preamble.
+        try:
+            lf = self._create_langfuse(
+                credentials.public_key,
+                credentials.secret_key,
+                host,
+            )
+
+            generation = _start_observation(
+                lf,
+                attribution,
+                name="chat-completion",
+                as_type="generation",
+                model=request.model,
+                input=request.messages,
+                metadata={"stream": True},
+            )
+        except Exception:
+            if _slot is not None:
+                _slot.release()
+            if preopened_stream is not None:
+                with contextlib.suppress(Exception):
+                    await preopened_stream.close()
+            raise
         # Native routing for the same reason as the non-streaming path —
         # Ollama's /v1 endpoint silently ignores `think` and lets reasoning
         # models emit on `delta.reasoning` with empty `delta.content`. See
@@ -1719,19 +1884,31 @@ class TracingService:
         captured_usage: dict | None = None
 
         try:
-            kwargs = dict(request.extra_params or {})
-            # Ask Ollama for a terminal usage chunk (choices=[] + usage) so the
-            # trace records real token counts instead of zeros. Mirrors what the
-            # native /api/chat path emits from prompt_eval_count/eval_count.
-            so = dict(kwargs.get("stream_options") or {})
-            so.setdefault("include_usage", True)
-            kwargs["stream_options"] = so
-            stream = await self._openai.chat.completions.create(
-                model=request.model,
-                messages=request.messages,
-                stream=True,
-                extra_body=kwargs,
-            )
+            stream = preopened_stream
+            if stream is None:
+                kwargs = dict(request.extra_params or {})
+                # Ask Ollama for a terminal usage chunk (choices=[] + usage) so the
+                # trace records real token counts instead of zeros. Mirrors what the
+                # native /api/chat path emits from prompt_eval_count/eval_count.
+                so = dict(kwargs.get("stream_options") or {})
+                so.setdefault("include_usage", True)
+                kwargs["stream_options"] = so
+                try:
+                    stream = await self._openai.chat.completions.create(
+                        model=request.model,
+                        messages=request.messages,
+                        stream=True,
+                        extra_body=kwargs,
+                    )
+                except APIStatusError as e:
+                    # Same conversion as the non-stream path. For ROUTE callers
+                    # this is unreachable in practice (open_v1_stream already
+                    # surfaced the 400 pre-headers); it covers direct callers.
+                    msg = _extract_upstream_error_message(e)
+                    status = int(getattr(e, "status_code", 400) or 400)
+                    raise UpstreamError(
+                        f"ollama /v1 {status}: {msg}", status_code=status
+                    ) from e
             tag_stripper = _ThinkingTagStripper() if self._strip_thinking_tags else None
             # Generation guard: same lever as the native path (Lever G). Breaks
             # the upstream iteration and emits a length finish + [DONE] so a

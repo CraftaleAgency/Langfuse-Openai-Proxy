@@ -251,6 +251,7 @@ async def test_models_route_adds_bare_aliases(monkeypatch):
             "require_env_credentials": False,
             "langfuse_public_key": "",
             "langfuse_secret_key": "",
+            "model_aliases": {},
         },
     )()
 

@@ -46,6 +46,7 @@ def get_tracing_service(settings: Settings = Depends(get_settings)) -> TracingSe
         upstream_api_key=settings.upstream_api_key,
         reasoning_as_content=settings.reasoning_as_content,
         max_tokens_floor=settings.max_tokens_floor,
+        num_ctx_map=settings.num_ctx_map,
         chat_think_off=settings.chat_think_off,
         strip_thinking_tags=settings.strip_thinking_tags,
         max_generation_seconds=settings.max_generation_seconds,
