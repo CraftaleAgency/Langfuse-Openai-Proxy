@@ -27,7 +27,7 @@ Anything larger spills to CPU/RAM and crawls at unusable prompt-eval speed — b
 | `gemma4-thinker:latest` | 7.6 GB | gemma4 11.9B Q4 | 262k | Reasoning, gemma family |
 | `gemma4-coder:latest` | 7.6 GB | gemma4 11.9B Q4 | 262k | Code, gemma family |
 | `gemma4-vision:latest` | 7.6 GB | gemma4 11.9B Q4 | 262k | Image chats |
-| `mistral-nemo:12b` | 7.1 GB | nemo 12B Q4 | 128k | Different family, tool pedigree, most VRAM headroom (added 2026-08-22) |
+| `mistral-nemo-32k:latest` | 9.7 GB | nemo 12B Q4, PARAMETER num_ctx 32768 | 32k (effective) | Different family, tool pedigree (added 2026-08-22). **Use this tag, not `mistral-nemo:12b`** — see the num_ctx note below |
 | `qwen3.5:9b` | 6.6 GB | qwen35 9B | 32k | Newest gen: tools + thinking + vision (added 2026-08-22) |
 
 ## 🟡 Light lane (fine for simple chat; `qwen2.5:7b` also handles tools acceptably)
@@ -54,6 +54,18 @@ family name** — same failure class as the deprecated aliases below) · `ravenx
 `qwen3-*` tags, kept only so old sessions resolve. **Use the `qwen3-*` names** — see the rule
 below. `coder14b:8k` is a leftover duplicate tag of the same base (8k-ctx Modelfile) — safe to
 delete on the next cleanup.
+
+## The num_ctx trap (why `mistral-nemo-32k` exists)
+
+Models whose tags match Odysseus's thinking patterns (any `qwen3*`, `thinker`, `gemma*`) get
+`think:false` on tool rounds → the proxy reroutes them to Ollama's **native** `/api/chat`, where
+`options.num_ctx` is honored → full context window (e.g. qwen3-14B runs at 40960).
+Models that DON'T match (e.g. plain `mistral-nemo:12b`) stay on the `/v1` passthrough, where
+**Ollama ignores `options.num_ctx`** → the model loads at its Modelfile default (nemo: 4096)
+→ agent prompts (~14k tokens) get truncated → mangled tool calls, "no substantive output".
+Fix pattern: derive a local tag with a baked-in window —
+`printf "FROM <model>\nPARAMETER num_ctx 32768\n" > /tmp/MF && ollama create <name>-32k -f /tmp/MF`
+— keeping the family name in the tag.
 
 ## The family-name rule (important)
 
