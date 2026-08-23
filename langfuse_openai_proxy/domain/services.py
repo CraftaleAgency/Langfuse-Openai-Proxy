@@ -222,6 +222,30 @@ def _sanitize_tool_for_ollama(tool: Any) -> Any:
     return out
 
 
+_OLLAMA_THINK_LEVELS = frozenset({"high", "medium", "low", "max"})
+_OLLAMA_THINK_FALSE = frozenset({"false", "0", "no", "off"})
+_OLLAMA_THINK_TRUE = frozenset({"true", "1", "yes", "on"})
+
+
+def _normalize_ollama_think(value):
+    """Coerce client `think` values into what Ollama actually accepts.
+
+    Ollama wants a real bool or a level string (low/medium/high/max). JS
+    clients and extra_body often send the JSON *string* ``"false"`` /
+    ``"true"``, which Ollama rejects with 400 (2026-08-23 incident).
+    ``bool("low")`` is True, so level strings must stay strings.
+    """
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in _OLLAMA_THINK_FALSE:
+            return False
+        if lowered in _OLLAMA_THINK_TRUE:
+            return True
+        if lowered in _OLLAMA_THINK_LEVELS:
+            return lowered
+    return value
+
+
 def _build_ollama_native_body(model: str, messages: list, extra_params: dict) -> dict:
     """Translate an OpenAI chat request to Ollama's native /api/chat format."""
     body: dict = {
@@ -244,10 +268,9 @@ def _build_ollama_native_body(model: str, messages: list, extra_params: dict) ->
         body["options"] = options
 
     if "think" in extra_params:
-        # Pass through raw — Ollama accepts bool OR a level string
-        # ("low"/"medium"/"high"/"max"). bool() here would silently coerce
-        # think="low" back to True (full-power reasoning → runaway).
-        body["think"] = extra_params["think"]
+        # Normalize stringified bools; leave real level strings alone.
+        # bool() here would silently coerce think="low" → True (runaway).
+        body["think"] = _normalize_ollama_think(extra_params["think"])
 
     # response_format: {"type": "json_object"} → format: "json"
     rf = extra_params.get("response_format")

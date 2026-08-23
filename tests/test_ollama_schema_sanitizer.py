@@ -8,6 +8,7 @@ poisons the whole request, so every schema is normalized before /api/chat.
 
 from langfuse_openai_proxy.domain.services import (
     _build_ollama_native_body,
+    _normalize_ollama_think,
     _sanitize_json_schema,
     _sanitize_tool_for_ollama,
 )
@@ -441,3 +442,29 @@ def test_full_registry_tool_sanitizes_cleanly():
     params = out["function"]["parameters"]
     assert params["properties"]["registryType"]["enum"] == ["cloud"]
     assert "const" not in params["properties"]["registryType"]
+
+
+def test_normalize_ollama_think_stringified_bools():
+    # 2026-08-23: clients sent think="false" (string) → Ollama 400.
+    assert _normalize_ollama_think("false") is False
+    assert _normalize_ollama_think("False") is False
+    assert _normalize_ollama_think("true") is True
+    assert _normalize_ollama_think(False) is False
+    assert _normalize_ollama_think(True) is True
+
+
+def test_normalize_ollama_think_keeps_level_strings():
+    # bool("low") is True — must not coerce levels (runaway).
+    assert _normalize_ollama_think("low") == "low"
+    assert _normalize_ollama_think("medium") == "medium"
+    assert _normalize_ollama_think("high") == "high"
+    assert _normalize_ollama_think("max") == "max"
+
+
+def test_build_ollama_native_body_coerces_think_false_string():
+    body = _build_ollama_native_body(
+        "qwen3.5:9b",
+        [{"role": "user", "content": "hi"}],
+        {"think": "false", "max_tokens": 2000},
+    )
+    assert body["think"] is False
