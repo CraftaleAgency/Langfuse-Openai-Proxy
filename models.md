@@ -27,8 +27,8 @@ Anything larger spills to CPU/RAM and crawls at unusable prompt-eval speed — b
 | `gemma4-thinker:latest` | 7.6 GB | gemma4 11.9B Q4 | 262k | Reasoning, gemma family |
 | `gemma4-coder:latest` | 7.6 GB | gemma4 11.9B Q4 | 262k | Code, gemma family |
 | `gemma4-vision:latest` | 7.6 GB | gemma4 11.9B Q4 | 262k | Image chats |
-| `mistral-nemo-32k:latest` | 9.7 GB | nemo 12B Q4, PARAMETER num_ctx 32768 | 32k (effective) | Different family, tool pedigree (added 2026-08-22). **Use this tag, not `mistral-nemo:12b`** — see the num_ctx note below |
-| `qwen3.5:9b` | 6.6 GB | qwen35 9B | 32k | Newest gen: tools + thinking + vision (added 2026-08-22) |
+| `mistral-nemo:12b` | 7.1 GB | nemo 12B Q4 | 128k | Different family, tool pedigree (added 2026-08-22) |
+| `qwen3.5:9b` | 6.6 GB | qwen35 9B | 128k | Newest gen: tools + thinking + vision (added 2026-08-22). Full-ctx loads take ~8.4 GB VRAM — see the context note below |
 
 ## 🟡 Light lane (fine for simple chat; `qwen2.5:7b` also handles tools acceptably)
 
@@ -55,17 +55,15 @@ family name** — same failure class as the deprecated aliases below) · `ravenx
 below. `coder14b:8k` is a leftover duplicate tag of the same base (8k-ctx Modelfile) — safe to
 delete on the next cleanup.
 
-## The num_ctx trap (why `mistral-nemo-32k` exists)
+## Context windows on 12 GB (2026-08-23 policy)
 
-Models whose tags match Odysseus's thinking patterns (any `qwen3*`, `thinker`, `gemma*`) get
-`think:false` on tool rounds → the proxy reroutes them to Ollama's **native** `/api/chat`, where
-`options.num_ctx` is honored → full context window (e.g. qwen3-14B runs at 40960).
-Models that DON'T match (e.g. plain `mistral-nemo:12b`) stay on the `/v1` passthrough, where
-**Ollama ignores `options.num_ctx`** → the model loads at its Modelfile default (nemo: 4096)
-→ agent prompts (~14k tokens) get truncated → mangled tool calls, "no substantive output".
-Fix pattern: derive a local tag with a baked-in window —
-`printf "FROM <model>\nPARAMETER num_ctx 32768\n" > /tmp/MF && ollama create <name>-32k -f /tmp/MF`
-— keeping the family name in the tag.
+User decision: FULL model contexts (up to 128k) are wanted — no derived -32k tags (all deleted).
+Base tags load their Modelfile default (e.g. qwen3.5:9b = 131072 → ~8.4 GB VRAM incl. KV).
+That fits the 3060 alone, but two rules keep it healthy:
+1. ONE model resident at a time (concurrent big-model requests can exceed VRAM; OLLAMA_MAX_LOADED_MODELS=2 exists for gemma4+nomic-embed pairs only — don't request two 8 GB+ models together).
+2. OLLAMA_KEEP_ALIVE=10m (set 2026-08-23) releases VRAM + mmap'd RAM quickly after idle.
+Residual: a 128k load + host RAM exhaustion is what wedged the queue on 2026-08-22 (0.5 tok/s class) — if that smell returns, restart ollama and check free -h. Real fix = 32 GB RAM.
+Note: Ollama /v1 ignores options.num_ctx (Modelfile wins); the native /api/chat path honors it. OLLAMA_CONTEXT_LENGTH=16384 (set 2026-08-22) is only a floor for requests that carry no num_ctx AND models whose Modelfile doesn't pin one.
 
 ## The family-name rule (important)
 
