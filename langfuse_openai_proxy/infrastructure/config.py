@@ -231,6 +231,9 @@ class Settings:
     # any `reasoning` text into `content` (keeping `reasoning` too) so every client
     # sees a normal content stream. Default off to preserve tracing fidelity for
     # clients that DO distinguish reasoning from content.
+    reasoning_salvage_on_empty: bool = os.environ.get(
+        "REASONING_SALVAGE_ON_EMPTY", "true"
+    ).lower() in ("1", "true", "yes", "on")
     reasoning_as_content: bool = os.environ.get("REASONING_AS_CONTENT", "").lower() in (
         "1",
         "true",

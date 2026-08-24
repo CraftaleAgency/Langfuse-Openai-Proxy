@@ -1058,6 +1058,7 @@ class TracingService:
         upstream_base_url: str,
         upstream_api_key: str,
         reasoning_as_content: bool = False,
+        reasoning_salvage_on_empty: bool = True,
         max_tokens_floor: int | None = None,
         num_ctx_map: dict[str, int] | None = None,
         chat_think_off: bool = False,
@@ -1073,6 +1074,13 @@ class TracingService:
         # that only read `content` (OpenClaw's openai-completions adapter) see the
         # model's output instead of an empty stream. See Settings.reasoning_as_content.
         self._reasoning_as_content = reasoning_as_content
+        # When True (default), a stream that produced ONLY reasoning (content
+        # stayed empty because the fold was per-request disabled, e.g. Odysseus
+        # sends X-Reasoning-As-Content: false) gets its reasoning re-emitted as
+        # a final content delta instead of an empty stream — downstream then
+        # reads "no substantive output" and 502s the whole agent turn. Salvage
+        # only fires when the alternative is an empty stream.
+        self._reasoning_salvage_on_empty = reasoning_salvage_on_empty
         # When set, inject/raise max_tokens on chat requests so reasoning models
         # don't burn their entire (small) budget on hidden thinking. See
         # Settings.max_tokens_floor.
@@ -1383,6 +1391,8 @@ class TracingService:
         # normally. See Lever G / cloudflare-524-prompt-eval-ceiling.
         guard_start = time.monotonic()
         guard_tripped = False
+        saw_content = False
+        salvage_reasoning: list[str] = []
         # Path-aware guard: for known-local callers (no Cloudflare 524 ceiling)
         # reset the clock on the first emitted token so a cold model load
         # (~88s for qwen3coder30b) doesn't consume the budget. No-op until the
@@ -1607,8 +1617,11 @@ class TracingService:
                         #  3. otherwise (no content, no reasoning, or fold already
                         #     happened above) → empty delta.
                         if content:
+                            saw_content = True
                             delta = {"content": content}
                         elif reasoning and not reasoning_as_content:
+                            if self._reasoning_salvage_on_empty:
+                                salvage_reasoning.append(reasoning)
                             delta = {"reasoning": reasoning}
                         else:
                             delta = {}
@@ -1662,6 +1675,32 @@ class TracingService:
                             "created": created,
                             "model": request.model,
                             "choices": [{"index": 0, "delta": {"content": tail}}],
+                        }
+                    )
+                    + "\n\n"
+                )
+
+        # Reasoning salvage: the model produced ONLY reasoning and the fold
+        # was disabled for this request. Re-emit it as content so the client
+        # sees the model's actual output instead of an empty stream (which
+        # agent loops surface as "no substantive output" → 502).
+        if self._reasoning_salvage_on_empty and salvage_reasoning and not saw_content:
+            salvaged = "".join(salvage_reasoning).strip()
+            if salvaged:
+                logger.warning(
+                    "Salvaging reasoning-only stream as content (model=%s, %d chars)",
+                    request.model,
+                    len(salvaged),
+                )
+                yield (
+                    "data: "
+                    + json.dumps(
+                        {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": request.model,
+                            "choices": [{"index": 0, "delta": {"content": salvaged}}],
                         }
                     )
                     + "\n\n"
