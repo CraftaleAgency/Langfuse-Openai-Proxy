@@ -38,8 +38,15 @@ services:
       - LOCAL_GUARD_HOSTS=${LOCAL_GUARD_HOSTS:-}
       - STRIP_THINKING_TAGS=${STRIP_THINKING_TAGS:-true}
     networks:
-      - default
-      - dokploy-network
+      default: {}
+      dokploy-network:
+        aliases:
+          # Backward-compat DNS name: internal consumers (macreo-mail-sync,
+          # macreo-workspace-app, odysseus, MiroFish) still resolve the
+          # pre-rename service name on the overlay. Dropping this alias
+          # breaks them with EAI_AGAIN (fetch failed) — see CraftOps
+          # 2026-08-24 incident.
+          - langfuse-openai-proxy
     healthcheck:
       test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
       interval: 30s
