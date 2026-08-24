@@ -37,6 +37,7 @@ services:
       - OLLAMA_QUEUE_TIMEOUT=${OLLAMA_QUEUE_TIMEOUT:-45}
       - LOCAL_GUARD_HOSTS=${LOCAL_GUARD_HOSTS:-}
       - STRIP_THINKING_TAGS=${STRIP_THINKING_TAGS:-true}
+      - CHAT_THINK_OFF=${CHAT_THINK_OFF:-false}
     networks:
       default: {}
       dokploy-network:
