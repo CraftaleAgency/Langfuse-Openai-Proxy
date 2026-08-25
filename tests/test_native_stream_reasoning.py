@@ -165,3 +165,67 @@ async def test_native_reasoning_folded_when_folding(monkeypatch):
     assert deltas[0].get("reasoning") in (None, "", "thinking...")
     # Content chunk passes through.
     assert any(d.get("content") == "answer" for d in deltas)
+
+
+@pytest.mark.asyncio
+async def test_native_split_stream_tool_calls_finish_reason(monkeypatch):
+    """Split-stream regression (OpenClaw/qwen3.5 class E): Ollama emits the
+    tool call on an earlier chunk, then a terminal done chunk with
+    done_reason="stop". The stream MUST close with finish_reason="tool_calls"
+    or OpenAI-compat clients discard the call."""
+    lines = [
+        _native_line({"role": "assistant", "content": "I'll check."}),
+        _native_line(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {"name": "craftlead__list_leads", "arguments": {"q": "uk"}}
+                    }
+                ],
+            }
+        ),
+        _native_line({"role": "assistant", "content": ""}, done=True, done_reason="stop"),
+    ]
+    monkeypatch.setattr(services, "get_http_client", lambda: _FakeHttpStream(lines))
+
+    service = _make_service(reasoning_as_content=False)
+    events = _parse_sse_events(
+        [c async for c in service.stream_chat_completion(_CREDENTIALS, _request(), "host")]
+    )
+
+    finishes = [
+        ev["choices"][0].get("finish_reason")
+        for ev in events
+        if ev.get("choices") and ev["choices"][0].get("finish_reason")
+    ]
+    assert finishes == ["tool_calls"], f"expected single tool_calls finish, got {finishes}"
+
+    tc_deltas = [
+        ev["choices"][0]["delta"]["tool_calls"]
+        for ev in events
+        if ev.get("choices") and ev["choices"][0].get("delta", {}).get("tool_calls")
+    ]
+    assert tc_deltas and tc_deltas[0][0]["function"]["name"] == "craftlead__list_leads"
+
+
+@pytest.mark.asyncio
+async def test_native_done_reason_stop_without_tools_stays_stop(monkeypatch):
+    """Plain stop stays stop — the saw_tool_calls override must not fire."""
+    lines = [
+        _native_line({"role": "assistant", "content": "hello"}),
+        _native_line({"role": "assistant", "content": ""}, done=True, done_reason="stop"),
+    ]
+    monkeypatch.setattr(services, "get_http_client", lambda: _FakeHttpStream(lines))
+
+    service = _make_service(reasoning_as_content=False)
+    events = _parse_sse_events(
+        [c async for c in service.stream_chat_completion(_CREDENTIALS, _request(), "host")]
+    )
+    finishes = [
+        ev["choices"][0].get("finish_reason")
+        for ev in events
+        if ev.get("choices") and ev["choices"][0].get("finish_reason")
+    ]
+    assert finishes == ["stop"]

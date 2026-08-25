@@ -1463,6 +1463,14 @@ class TracingService:
         guard_tripped = False
         saw_content = False
         salvage_reasoning: list[str] = []
+        # True once any chunk in THIS stream carried message.tool_calls. Ollama
+        # split streams can emit the tool call on an earlier chunk and then a
+        # terminal done chunk with done_reason="stop"; without this flag the
+        # proxy would close the stream with finish_reason="stop" and
+        # OpenAI-compat clients (OpenClaw) discard the already-emitted tool
+        # call deltas. The finish_reason MUST be "tool_calls" if a call was
+        # seen at any point in the stream.
+        saw_tool_calls = False
         # Path-aware guard: for known-local callers (no Cloudflare 524 ceiling)
         # reset the clock on the first emitted token so a cold model load
         # (~88s for qwen3coder30b) doesn't consume the budget. No-op until the
@@ -1602,6 +1610,8 @@ class TracingService:
                             guard_start = time.monotonic()
                             guard_reset_done = True
                         tool_calls = msg.get("tool_calls") or []
+                        if tool_calls:
+                            saw_tool_calls = True
                         if not content and reasoning and reasoning_as_content:
                             content = reasoning
                         if tag_stripper is not None and content:
@@ -1610,9 +1620,13 @@ class TracingService:
                         finish = None
                         if chunk.get("done"):
                             dr = chunk.get("done_reason")
-                            if dr == "length":
+                            if dr == "length" and not saw_tool_calls:
                                 finish = "length"
-                            elif dr == "tool_calls" or tool_calls:
+                            elif dr == "tool_calls" or tool_calls or saw_tool_calls:
+                                # saw_tool_calls covers the split-stream case:
+                                # the call rode an earlier chunk, this terminal
+                                # chunk says "stop". The client needs
+                                # finish_reason="tool_calls" to act on it.
                                 finish = "tool_calls"
                             else:
                                 finish = "stop"
