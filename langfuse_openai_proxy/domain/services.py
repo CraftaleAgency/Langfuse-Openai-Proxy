@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import AsyncGenerator
@@ -291,7 +292,7 @@ def _build_ollama_native_body(model: str, messages: list, extra_params: dict) ->
                 value = [_sanitize_tool_for_ollama(t) for t in value]
             body[k] = value
 
-    return body
+    return _apply_tool_first_nudge(body)
 
 
 def _tool_args_to_str(args) -> str:
@@ -307,6 +308,62 @@ def _tool_args_to_str(args) -> str:
     if isinstance(args, str):
         return args
     return json.dumps(args)
+
+
+def _flatten_content_parts(parts: list) -> str:
+    """Join OpenAI multipart content parts into one string for /api/chat."""
+    texts: list[str] = []
+    for part in parts:
+        if isinstance(part, dict):
+            if isinstance(part.get("text"), str):
+                texts.append(part["text"])
+            else:
+                texts.append(f"[non-text part: {part.get('type', 'unknown')}]")
+        elif isinstance(part, str):
+            texts.append(part)
+    return "\n".join(t for t in texts if t != "")
+
+
+_TOOL_FIRST_NUDGE = (
+    "\n\n[directive] A tool exists for this. Your reply MUST be a single "
+    "tool call to the most relevant tool now. Do not describe what you will "
+    "do; call it."
+)
+
+
+def _tool_first_nudge_enabled() -> bool:
+    """Env kill-switch for the first-turn tool-call nudge (default on)."""
+    return os.environ.get("TOOL_FIRST_NUDGE", "true").lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _apply_tool_first_nudge(body: dict) -> dict:
+    """Append a call-a-tool directive to the last user message on turn one.
+
+    Only fires when the request carries tools AND the model has not yet spoken
+    (no assistant message in history) — i.e. the exact turn where small models
+    narrate intent instead of emitting tool_calls. Ollama's /api/chat has no
+    tool_choice=required, so a prompt-side directive is the only enforcement
+    point. No-op when TOOL_FIRST_NUDGE=false or there is no user message.
+    """
+    if not body.get("tools") or not _tool_first_nudge_enabled():
+        return body
+    msgs = body.get("messages") or []
+    if any(isinstance(m, dict) and m.get("role") == "assistant" for m in msgs):
+        return body
+    for m in reversed(msgs):
+        if isinstance(m, dict) and m.get("role") == "user":
+            content = m.get("content")
+            if not isinstance(content, str):
+                continue
+            new_msgs = list(msgs)
+            new_msgs[msgs.index(m)] = {**m, "content": content + _TOOL_FIRST_NUDGE}
+            return {**body, "messages": new_msgs}
+    return body
 
 
 def _ollama_native_messages(messages: list) -> list:
@@ -327,9 +384,22 @@ def _ollama_native_messages(messages: list) -> list:
     Inverse of _tool_args_to_str (which goes object→string for the response).
     Tool-result ``content`` and all other fields pass through unchanged. Input
     is not mutated.
+
+    Second transformation: OpenAI multipart content (a list of typed parts)
+    is flattened to a plain string. Ollama's /api/chat parser requires
+    ``messages[].content`` to be a string and rejects arrays with a
+    deterministic 400 — ``json: cannot unmarshal array into Go struct field
+    ChatRequest.messages.content of type string``. Agentic clients resubmit
+    history with array content after a narrated turn, so without flattening
+    every retry of a narrating model dies with that 400 (observed live behind
+    OpenClaw/qwen3.5:9b). Text parts are joined; non-text parts (images) are
+    represented as a ``[non-text part: <type>]`` marker so the model still
+    sees that something was there.
     """
     out: list = []
     for m in messages:
+        if isinstance(m, dict) and isinstance(m.get("content"), list):
+            m = {**m, "content": _flatten_content_parts(m["content"])}
         if not isinstance(m, dict) or not m.get("tool_calls"):
             out.append(m)
             continue

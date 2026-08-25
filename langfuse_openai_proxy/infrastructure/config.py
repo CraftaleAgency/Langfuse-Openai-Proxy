@@ -263,6 +263,21 @@ class Settings:
         "yes",
         "on",
     )
+
+    # When True, requests that carry tools and are on their FIRST assistant turn
+    # get a short directive appended to the last user message: call a tool now,
+    # don't narrate. Small reasoning-capable models (qwen3.5:9b behind OpenClaw)
+    # otherwise narrate intent instead of emitting tool_calls ~half the time,
+    # and the client's retry path then breaks on Ollama's array-content 400
+    # (fixed separately in _ollama_native_messages). Kills the need for a
+    # tool_choice=required guard the upstream stack doesn't support. Default ON;
+    # set TOOL_FIRST_NUDGE=false to disable.
+    tool_first_nudge: bool = os.environ.get("TOOL_FIRST_NUDGE", "true").lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
     # Strip inline scaffolding tags (<thinking>/<analysis>/<reasoning>/<plan>/…)
     # that some finetunes emit into streamed content. The thinking-style blocks
     # are removed entirely; <plan> is unwrapped (tags dropped, text kept).
