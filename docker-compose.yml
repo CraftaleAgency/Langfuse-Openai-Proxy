@@ -38,6 +38,7 @@ services:
       - LOCAL_GUARD_HOSTS=${LOCAL_GUARD_HOSTS:-}
       - STRIP_THINKING_TAGS=${STRIP_THINKING_TAGS:-true}
       - CHAT_THINK_OFF=${CHAT_THINK_OFF:-false}
+      - NATIVE_IMAGES_LAST_ONLY=${NATIVE_IMAGES_LAST_ONLY:-false}
     networks:
       default: {}
       dokploy-network:

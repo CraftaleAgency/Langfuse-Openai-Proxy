@@ -310,18 +310,107 @@ def _tool_args_to_str(args) -> str:
     return json.dumps(args)
 
 
-def _flatten_content_parts(parts: list) -> str:
-    """Join OpenAI multipart content parts into one string for /api/chat."""
+def _data_uri_base64(url: str) -> str | None:
+    """Return the RAW base64 payload of a ``data:...;base64,<payload>`` URI.
+
+    Returns None for anything else (remote http(s) URLs, non-base64 data
+    URIs) so callers can fall back to a visible text marker.
+    """
+    if not isinstance(url, str) or not url.lower().startswith("data:"):
+        return None
+    meta, sep, payload = url.partition(",")
+    if not sep or not payload:
+        return None
+    meta_l = meta.lower()
+    # MIME gate: Ollama's images field is for images only — a data: PDF or
+    # any other embedded document falls to the visible-marker path instead
+    # of being pushed through the vision decoder. And the transfer encoding
+    # must be the trailing ;base64 parameter (a ";name=base64.txt" filename
+    # containing the substring must NOT count).
+    if not meta_l.startswith("data:image/"):
+        return None
+    if not meta_l.endswith(";base64"):
+        return None
+    return payload.strip()
+
+
+def _flatten_content_parts(parts: list) -> tuple[str, list[str]]:
+    """Join OpenAI multipart content parts for Ollama's /api/chat.
+
+    Returns ``(joined_text, images)``.
+
+    Text parts are joined into one string — Ollama's Go parser rejects
+    array ``messages[].content`` with a deterministic 400, so the
+    flattening itself must stay (the historical fix from 61f754e).
+
+    ``image_url`` parts are NOT flattened away anymore: the old
+    ``[non-text part: image_url]`` placeholder meant the model literally
+    could not see the picture ("I cannot see any image attached to your
+    message" — 2026-09-09 live repro: identical request direct to
+    Ollama /v1 OCR'd a 3-line invoice, through the native lane the image
+    vanished). /api/chat supports vision natively via the message-level
+    ``images`` field (list of RAW base64 strings, no data: prefix), so
+    data-URI images are extracted into that list and the caller attaches
+    them as ``messages[i]["images"]``.
+
+    Remote http(s) image URLs cannot be fetched by Ollama — they stay as a
+    visible ``[remote image: <url>]`` marker (never silently dropped,
+    logged at debug) so the model at least knows an image was referenced.
+    """
     texts: list[str] = []
+    images: list[str] = []
     for part in parts:
         if isinstance(part, dict):
-            if isinstance(part.get("text"), str):
+            ptype = part.get("type")
+            if ptype == "image_url":
+                url = part.get("image_url")
+                if isinstance(url, dict):
+                    url = url.get("url")
+                b64 = _data_uri_base64(url if isinstance(url, str) else "")
+                if b64:
+                    images.append(b64)
+                    continue
+                logger.debug(
+                    "image_url part not fetchable by /api/chat (remote or "
+                    "non-base64 data URI); leaving a text marker: %s",
+                    str(url)[:120],
+                )
+                # Cap the marker so a huge inline URL can't flood the prompt
+                # with a marker the model can't use anyway.
+                display = str(url)
+                if len(display) > 256:
+                    display = display[:253] + "..."
+                texts.append(f"[remote image: {display}]")
+            elif isinstance(part.get("text"), str):
                 texts.append(part["text"])
             else:
-                texts.append(f"[non-text part: {part.get('type', 'unknown')}]")
+                texts.append(f"[non-text part: {ptype or 'unknown'}]")
         elif isinstance(part, str):
             texts.append(part)
-    return "\n".join(t for t in texts if t != "")
+    return "\n".join(t for t in texts if t != ""), images
+
+
+def _native_images_last_only_enabled() -> bool:
+    """Env switch NATIVE_IMAGES_LAST_ONLY (default OFF).
+
+    Agentic loops resubmit the FULL message history every round: without
+    this, every turn re-uploads every historical image — vision tokens,
+    another mmproj decode, and (on WAN-thin hosts) the base64 bytes again
+    per turn. When enabled, `images` is stripped from every message except
+    the LAST user one before the native /api/chat call.
+
+    Trade-off: last-only bounds the per-turn cost but the model can no
+    longer actually SEE earlier images (it only sees their absence in
+    history); default OFF re-sends everything so earlier images stay
+    referenceable. Choose per deployment: long agentic loops with one
+    working image → ON; multi-image comparison turns → OFF.
+    """
+    return os.environ.get("NATIVE_IMAGES_LAST_ONLY", "").lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 _TOOL_FIRST_NUDGE = (
@@ -366,6 +455,18 @@ def _apply_tool_first_nudge(body: dict) -> dict:
     return body
 
 
+def _native_last_user_image_indices(messages: list) -> set[int]:
+    """Indices allowed to carry `images` in last-only mode: the LAST user
+    message (empty set when there is none). Computed from the ORIGINAL
+    message list, so indices align 1:1 with the loop in
+    _ollama_native_messages."""
+    last = None
+    for i, m in enumerate(messages):
+        if isinstance(m, dict) and m.get("role") == "user":
+            last = i
+    return {last} if last is not None else set()
+
+
 def _ollama_native_messages(messages: list) -> list:
     """Normalize OpenAI chat messages for Ollama's native /api/chat endpoint.
 
@@ -392,14 +493,38 @@ def _ollama_native_messages(messages: list) -> list:
     ChatRequest.messages.content of type string``. Agentic clients resubmit
     history with array content after a narrated turn, so without flattening
     every retry of a narrating model dies with that 400 (observed live behind
-    OpenClaw/qwen3.5:9b). Text parts are joined; non-text parts (images) are
-    represented as a ``[non-text part: <type>]`` marker so the model still
-    sees that something was there.
+    OpenClaw/qwen3.5:9b). Text parts are joined; ``image_url`` parts with
+    data: URIs are extracted into Ollama's native ``messages[].images``
+    base64 list (see _flatten_content_parts) instead of being reduced to a
+    placeholder the model cannot see; remote-URL images keep a visible
+    ``[remote image: <url>]`` marker; other non-text parts still become
+    ``[non-text part: <type>]`` markers.
+
+    Third transformation (opt-in, NATIVE_IMAGES_LAST_ONLY=true): `images`
+    is stripped from every message except the last user one, bounding the
+    per-turn cost of agentic loops that resubmit full history — see
+    _native_images_last_only_enabled for the trade-off.
     """
     out: list = []
-    for m in messages:
+    keep_indices = _native_last_user_image_indices(messages)
+    for idx, m in enumerate(messages):
         if isinstance(m, dict) and isinstance(m.get("content"), list):
-            m = {**m, "content": _flatten_content_parts(m["content"])}
+            text, images = _flatten_content_parts(m["content"])
+            m = {**m, "content": text}
+            if images:
+                existing = m.get("images")
+                merged = images if not isinstance(existing, list) else existing + images
+                m = {**m, "images": merged}
+        if (
+            _native_images_last_only_enabled()
+            and isinstance(m, dict)
+            and m.get("images")
+            and idx not in keep_indices
+        ):
+            # Last-only mode: strip historical images (see
+            # _native_images_last_only_enabled for the trade-off). Copy
+            # without the key so caller input is still never mutated.
+            m = {k: v for k, v in m.items() if k != "images"}
         if not isinstance(m, dict) or not m.get("tool_calls"):
             out.append(m)
             continue
