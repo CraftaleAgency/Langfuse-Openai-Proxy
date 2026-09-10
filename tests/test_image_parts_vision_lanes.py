@@ -165,3 +165,124 @@ class TestPassthroughLaneForwardsMultipartVerbatim:
         )
         assert request.extra_params.get("think") is False
         assert native_calls and native_calls[0].get("think") is False
+
+
+class TestDataUriMimeGate:
+    """S1/S3: only data:image/*;base64 URIs may feed the images field."""
+
+    def test_pdf_data_uri_gets_marker_not_images(self):
+        from langfuse_openai_proxy.domain.services import _ollama_native_messages
+
+        msgs = [{"role": "user", "content": [
+            {"type": "image_url",
+             "image_url": {"url": "data:application/pdf;base64,aGVsbG8="}},
+            {"type": "text", "text": "see"},
+        ]}]
+        out = _ollama_native_messages(msgs)
+        assert "[remote image: data:application/pdf;base64,...]" in out[0]["content"].replace("aGVsbG8=", "...")
+        assert out[0]["content"].startswith("[remote image: data:application/pdf")
+        assert "images" not in out[0]
+
+    def test_name_param_containing_base64_does_not_count(self):
+        from langfuse_openai_proxy.domain.services import _ollama_native_messages
+
+        msgs = [{"role": "user", "content": [
+            {"type": "image_url",
+             "image_url": {"url": "data:text/plain;name=base64.txt,aGk="}},
+            {"type": "text", "text": "see"},
+        ]}]
+        out = _ollama_native_messages(msgs)
+        assert "images" not in out[0]
+        assert "[remote image: data:text/plain;name=base64.txt,aGk=]" == \
+            out[0]["content"].split("\n")[0]
+
+    def test_uppercase_data_uri_still_extracts(self):
+        """S3: case-insensitive data:/;BASE64 matching."""
+        from langfuse_openai_proxy.domain.services import _ollama_native_messages
+
+        msgs = [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "DATA:image/png;BASE64,aGVsbG8="}},
+        ]}]
+        out = _ollama_native_messages(msgs)
+        assert out[0]["images"] == ["aGVsbG8="]
+
+
+class TestRemoteMarkerCap:
+    def test_long_remote_url_marker_capped_at_256(self):
+        from langfuse_openai_proxy.domain.services import _flatten_content_parts
+
+        long_url = "https://h/" + "x" * 600
+        text, images = _flatten_content_parts(
+            [{"type": "image_url", "image_url": {"url": long_url}}]
+        )
+        assert images == []
+        assert text.startswith("[remote image: https://h/")
+        # marker = "[remote image: " + 256-char capped display + "]"
+        assert len(text) == len("[remote image: ]") + 256
+        assert text.endswith("...]")
+
+    def test_short_url_marker_unchanged(self):
+        from langfuse_openai_proxy.domain.services import _flatten_content_parts
+
+        text, _ = _flatten_content_parts(
+            [{"type": "image_url", "image_url": {"url": "https://h/i.png"}}]
+        )
+        assert text == "[remote image: https://h/i.png]"
+
+
+class TestNativeImagesLastOnly:
+    """W1: NATIVE_IMAGES_LAST_ONLY strips images from every message except
+    the last user one (agentic loops resubmit full history; without this
+    every round re-uploads every historical image). Default OFF."""
+
+    B64 = "aGVsbG8="
+    URI = "data:image/png;base64," + B64
+
+    def _history(self):
+        return [
+            {"role": "user", "content": [
+                {"type": "text", "text": "first"},
+                {"type": "image_url", "image_url": {"url": self.URI}},
+            ]},
+            {"role": "assistant", "content": "saw it"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "second"},
+                {"type": "image_url", "image_url": {"url": self.URI}},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,aGVsbG8x"}},
+            ]},
+        ]
+
+    def test_default_off_keeps_all_history_images(self, monkeypatch):
+        monkeypatch.delenv("NATIVE_IMAGES_LAST_ONLY", raising=False)
+        from langfuse_openai_proxy.domain.services import _ollama_native_messages
+
+        out = _ollama_native_messages(self._history())
+        assert out[0]["images"] == [self.B64]
+        assert out[2]["images"] == [self.B64, "aGVsbG8x"]
+
+    def test_last_only_keeps_exactly_the_last_user_images(self, monkeypatch):
+        monkeypatch.setenv("NATIVE_IMAGES_LAST_ONLY", "true")
+        from langfuse_openai_proxy.domain.services import _ollama_native_messages
+
+        history = self._history()
+        out = _ollama_native_messages(history)
+        assert "images" not in out[0]  # historical image stripped
+        assert "images" not in out[1]
+        assert out[2]["images"] == [self.B64, "aGVsbG8x"]  # last user intact
+        # Text content survives everywhere; caller input never mutated.
+        assert out[0]["content"] == "first"
+        assert "images" not in history[0]
+
+    def test_last_only_no_user_message_strips_everything(self, monkeypatch):
+        monkeypatch.setenv("NATIVE_IMAGES_LAST_ONLY", "1")
+        from langfuse_openai_proxy.domain.services import _ollama_native_messages
+
+        out = _ollama_native_messages([
+            {"role": "system", "content": "sys"},
+            {"role": "assistant", "content": [
+                {"type": "image_url", "image_url": {"url": self.URI}},
+                {"type": "text", "text": "hi"},
+            ]},
+        ])
+        assert out[1]["content"] == "hi"
+        assert "images" not in out[1]

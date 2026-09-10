@@ -316,12 +316,20 @@ def _data_uri_base64(url: str) -> str | None:
     Returns None for anything else (remote http(s) URLs, non-base64 data
     URIs) so callers can fall back to a visible text marker.
     """
-    if not isinstance(url, str) or not url.startswith("data:"):
+    if not isinstance(url, str) or not url.lower().startswith("data:"):
         return None
     meta, sep, payload = url.partition(",")
     if not sep or not payload:
         return None
-    if "base64" not in meta.lower():
+    meta_l = meta.lower()
+    # MIME gate: Ollama's images field is for images only — a data: PDF or
+    # any other embedded document falls to the visible-marker path instead
+    # of being pushed through the vision decoder. And the transfer encoding
+    # must be the trailing ;base64 parameter (a ";name=base64.txt" filename
+    # containing the substring must NOT count).
+    if not meta_l.startswith("data:image/"):
+        return None
+    if not meta_l.endswith(";base64"):
         return None
     return payload.strip()
 
@@ -367,7 +375,12 @@ def _flatten_content_parts(parts: list) -> tuple[str, list[str]]:
                     "non-base64 data URI); leaving a text marker: %s",
                     str(url)[:120],
                 )
-                texts.append(f"[remote image: {url}]")
+                # Cap the marker so a huge inline URL can't flood the prompt
+                # with a marker the model can't use anyway.
+                display = str(url)
+                if len(display) > 256:
+                    display = display[:253] + "..."
+                texts.append(f"[remote image: {display}]")
             elif isinstance(part.get("text"), str):
                 texts.append(part["text"])
             else:
@@ -375,6 +388,29 @@ def _flatten_content_parts(parts: list) -> tuple[str, list[str]]:
         elif isinstance(part, str):
             texts.append(part)
     return "\n".join(t for t in texts if t != ""), images
+
+
+def _native_images_last_only_enabled() -> bool:
+    """Env switch NATIVE_IMAGES_LAST_ONLY (default OFF).
+
+    Agentic loops resubmit the FULL message history every round: without
+    this, every turn re-uploads every historical image — vision tokens,
+    another mmproj decode, and (on WAN-thin hosts) the base64 bytes again
+    per turn. When enabled, `images` is stripped from every message except
+    the LAST user one before the native /api/chat call.
+
+    Trade-off: last-only bounds the per-turn cost but the model can no
+    longer actually SEE earlier images (it only sees their absence in
+    history); default OFF re-sends everything so earlier images stay
+    referenceable. Choose per deployment: long agentic loops with one
+    working image → ON; multi-image comparison turns → OFF.
+    """
+    return os.environ.get("NATIVE_IMAGES_LAST_ONLY", "").lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 _TOOL_FIRST_NUDGE = (
@@ -419,6 +455,18 @@ def _apply_tool_first_nudge(body: dict) -> dict:
     return body
 
 
+def _native_last_user_image_indices(messages: list) -> set[int]:
+    """Indices allowed to carry `images` in last-only mode: the LAST user
+    message (empty set when there is none). Computed from the ORIGINAL
+    message list, so indices align 1:1 with the loop in
+    _ollama_native_messages."""
+    last = None
+    for i, m in enumerate(messages):
+        if isinstance(m, dict) and m.get("role") == "user":
+            last = i
+    return {last} if last is not None else set()
+
+
 def _ollama_native_messages(messages: list) -> list:
     """Normalize OpenAI chat messages for Ollama's native /api/chat endpoint.
 
@@ -451,9 +499,15 @@ def _ollama_native_messages(messages: list) -> list:
     placeholder the model cannot see; remote-URL images keep a visible
     ``[remote image: <url>]`` marker; other non-text parts still become
     ``[non-text part: <type>]`` markers.
+
+    Third transformation (opt-in, NATIVE_IMAGES_LAST_ONLY=true): `images`
+    is stripped from every message except the last user one, bounding the
+    per-turn cost of agentic loops that resubmit full history — see
+    _native_images_last_only_enabled for the trade-off.
     """
     out: list = []
-    for m in messages:
+    keep_indices = _native_last_user_image_indices(messages)
+    for idx, m in enumerate(messages):
         if isinstance(m, dict) and isinstance(m.get("content"), list):
             text, images = _flatten_content_parts(m["content"])
             m = {**m, "content": text}
@@ -461,6 +515,16 @@ def _ollama_native_messages(messages: list) -> list:
                 existing = m.get("images")
                 merged = images if not isinstance(existing, list) else existing + images
                 m = {**m, "images": merged}
+        if (
+            _native_images_last_only_enabled()
+            and isinstance(m, dict)
+            and m.get("images")
+            and idx not in keep_indices
+        ):
+            # Last-only mode: strip historical images (see
+            # _native_images_last_only_enabled for the trade-off). Copy
+            # without the key so caller input is still never mutated.
+            m = {k: v for k, v in m.items() if k != "images"}
         if not isinstance(m, dict) or not m.get("tool_calls"):
             out.append(m)
             continue
