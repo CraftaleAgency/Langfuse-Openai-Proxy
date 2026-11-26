@@ -883,7 +883,19 @@ def _schedule_flush(lf) -> None:
 # These land in `content` (not `reasoning`) and get streamed token-by-token,
 # so a tag can be split across many chunks — hence a stateful stripper rather
 # than a per-chunk regex.
-_BLOCK_TAGS = ("thinking", "analysis", "reasoning", "think", "reflection")
+_BLOCK_TAGS = (
+    "thinking",
+    "analysis",
+    "reasoning",
+    "think",
+    "reflection",
+    # Claude Code injects <system-reminder> blocks (skills list, context
+    # notices) into the conversation as metadata. Small models sometimes
+    # regurgitate the block verbatim as their reply (claude-local lane,
+    # 2026-11-26: a bare 'hi' came back with the full skills list). It is
+    # never legitimate assistant content — strip tags + inner text.
+    "system-reminder",
+)
 _UNWRAP_TAGS = ("plan",)
 _ALL_TAGS = _BLOCK_TAGS + _UNWRAP_TAGS
 _OPEN_RE = re.compile(r"<(?P<tag>" + "|".join(_ALL_TAGS) + r")\b[^>]*>", re.IGNORECASE)
@@ -891,7 +903,11 @@ _OPEN_RE = re.compile(r"<(?P<tag>" + "|".join(_ALL_TAGS) + r")\b[^>]*>", re.IGNO
 # with no closing chevron) and any trailing whitespace.
 _CLOSE_RES = {t: re.compile(r"</" + t + r"\s*>?", re.IGNORECASE) for t in _ALL_TAGS}
 # Longest opener/closer we might hold back while a tag forms across chunks.
-_TAG_LOOKBACK = 16
+# Must cover the longest closer fully: in mute mode the buffer is capped at
+# this length, so a closer longer than it can never complete mid-buffer when
+# chunks are small ("</system-reminder>" is 18 chars — a fixed 16 silently
+# swallowed everything after the opener on per-char streams).
+_TAG_LOOKBACK = max(len("</" + t + ">") for t in _ALL_TAGS) + 4
 
 # Gemma-4 / composer "channel" sentinels. The composer2.5 finetune emits
 # <|channel|> to switch output channels (thought/translation/final), <|end|>

@@ -288,6 +288,40 @@ def test_tool_response_marker_streaming_by_char():
     assert _feed_by_char(src) == "intro visible answer"
 
 
+# --- echoed <system-reminder> blocks --------------------------------------- #
+# Claude Code injects them as conversation metadata; thinker14b on the
+# claude-local lane sometimes regurgitated the whole block (skills list) as
+# its reply to a bare 'hi' (2026-11-26). Never legitimate assistant content:
+# strip tags + inner text, like thinking blocks.
+
+
+def test_echoed_system_reminder_stripped_entirely():
+    src = (
+        "<system-reminder>\nAn attached file may provide extra context.\n"
+        "- skill one\n- skill two\n</system-reminder>\nHello! How can I help?"
+    )
+    assert _strip_thinking_tags(src) == "\nHello! How can I help?"
+
+
+def test_echoed_system_reminder_alone_leaves_empty():
+    src = "<system-reminder>skills: a, b, c</system-reminder>"
+    assert _strip_thinking_tags(src) == ""
+
+
+def test_echoed_system_reminder_streaming_by_char():
+    src = "<system-reminder>list of skills here</system-reminder>visible answer"
+    assert _feed_by_char(src) == "visible answer"
+
+
+def test_unclosed_system_reminder_swallows_rest():
+    """Model echoes the opener but never closes it: mute to end-of-stream
+    (same contract as an unclosed <thinking> block)."""
+    s = _ThinkingTagStripper()
+    out = s.feed("answer<system-reminder>skills and more text that never ends")
+    out += s.flush()
+    assert out == "answer"
+
+
 def test_truncated_channel_marker_dropped_at_flush():
     """Model started '<|channel' but hit max_tokens mid-marker. Held mid-stream,
     then dropped at flush — no stray '<|' artifact."""
