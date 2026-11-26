@@ -894,31 +894,44 @@ _CLOSE_RES = {t: re.compile(r"</" + t + r"\s*>?", re.IGNORECASE) for t in _ALL_T
 _TAG_LOOKBACK = 16
 
 # Gemma-4 / composer "channel" sentinels. The composer2.5 finetune emits
-# <|channel|> to switch output channels (thought/translation/final) and <|end|>
-# to close one. Ollama's stock gemma4 parser doesn't always intercept these for
-# community finetunes, so they leak as LITERAL text into content (observed live
-# as "<channel|>I'll update one phrase..."). They are single sentinels — not
+# <|channel|> to switch output channels (thought/translation/final), <|end|>
+# to close one, and <|tool_response|> to wrap tool output (observed leaking
+# into Odysseus chat as literal text, 2026-11-26). Ollama's stock gemma4
+# parser doesn't always intercept these for community finetunes, so they leak
+# as LITERAL text into content (observed live as
+# "<channel|>I'll update one phrase..."). They are single sentinels — not
 # paired open/close blocks — so we delete the marker in place and keep the
 # surrounding text (the visible answer rides after the final-channel marker).
 # Stripping them client-side is half the fix; the other half is that, without
 # this, the leaked markers are fed back into .Response on the next turn and
 # corrupt the model's view of its own conversation history — a likely cause of
 # the multi-turn confabulation (wrong task, fabricated todos).
-_CHANNEL_RE = re.compile(r"<\|?(?:channel|end)\|?>", re.IGNORECASE)
-# All the sentinel shapes we may need to match / hold back: pipes optional on
-# either side, covering "<|channel|>", "<channel|>" (the live leak), "<|end|>",
-# etc. Truncated forms ("<|channel" with no closer) are reached by prefix
-# iteration in _partial_tag_len / _drop_trailing_partial_marker, so they don't
-# need their own entries here.
+#
+# A pipe is REQUIRED on at least one side. The pipe-less forms ("<end>",
+# "<channel>") were speculative and are actively harmful: they matched the
+# plain word "END" inside Odysseus's mail-body delimiter <<<END>>>, stripping
+# the inner <END> so the closer arrived as <<>> and the mail validator
+# rejected every AI reply on that lane (demonstrated 2026-11-25). No live leak
+# was ever captured in a pipe-less shape.
+_CHANNEL_RE = re.compile(
+    r"<(?:\|(?:channel|end|tool_response)\|?>|(?:channel|end|tool_response)\|>)",
+    re.IGNORECASE,
+)
+# All the sentinel shapes we may need to match / hold back: one pipe on the
+# left ("<|channel>"), on the right ("<channel|>"), or both ("<|channel|>") —
+# never none. Truncated forms ("<|channel" with no closer) are reached by
+# prefix iteration in _partial_tag_len / _drop_trailing_partial_marker, so
+# they don't need their own entries here.
 _CHANNEL_MARKERS = (
     "<|channel|>",
     "<channel|>",
     "<|channel>",
-    "<channel>",
     "<|end|>",
     "<end|>",
     "<|end>",
-    "<end>",
+    "<|tool_response|>",
+    "<tool_response|>",
+    "<|tool_response>",
 )
 
 
@@ -957,10 +970,11 @@ class _ThinkingTagStripper:
       (tags + inner text — scaffolding).
     - <plan>: unwrapped — tags removed, inner text preserved (it's the
       deliverable).
-    - <|channel|>/<channel|>/<|end|>/… (gemma4 composer sentinels): the marker
-      is dropped in place, surrounding text preserved — the visible answer
-      rides after the final-channel marker, and stripping the marker stops it
-      being fed back into .Response on the next turn (which corrupts context).
+    - <|channel|>/<channel|>/<|end|>/… (gemma4 composer sentinels, pipes
+      required on at least one side — see _CHANNEL_RE): the marker is dropped
+      in place, surrounding text preserved — the visible answer rides after
+      the final-channel marker, and stripping the marker stops it being fed
+      back into .Response on the next turn (which corrupts context).
     """
 
     def __init__(self) -> None:

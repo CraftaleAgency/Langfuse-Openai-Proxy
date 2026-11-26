@@ -246,8 +246,46 @@ def test_channel_marker_streaming_by_char():
 
 
 def test_channel_marker_no_pipes_streaming_by_char():
-    """The no-pipe '<channel>' form, fed char by char."""
-    assert _feed_by_char("a<channel>b") == "ab"
+    """Pipe-less sentinels are NOT stripped. '<channel>'/'<end>' matched the
+    plain word END inside Odysseus's mail delimiter <<<END>>>, corrupting the
+    closer to <<>> (2026-11-25); a pipe on at least one side is required."""
+    assert _feed_by_char("a<channel>b") == "a<channel>b"
+    assert _feed_by_char("a<end>b") == "a<end>b"
+
+
+def test_mail_delimiter_triple_end_untouched():
+    """Regression (2026-11-25): Odysseus mail bodies close with <<<END>>>; the
+    old regex ate the inner <END> and the validator rejected the reply."""
+    src = "Here is your answer.\n<<<END>>>"
+    out = _strip_thinking_tags(src)
+    assert out == src
+    assert "<<<END>>>" in out
+
+
+# --- gemma4 tool_response sentinels ---------------------------------------- #
+# The nudge-forced collapsed turns on Odysseus leaked <|tool_response|> as
+# literal text into chat (2026-11-26). Same treatment as channel sentinels:
+# drop the marker, keep the surrounding text.
+
+
+def test_tool_response_marker_dropped():
+    src = "a<|tool_response|>b"
+    assert _strip_thinking_tags(src) == "ab"
+
+
+def test_tool_response_marker_pipe_variants():
+    assert _strip_thinking_tags("x<tool_response|>y") == "xy"
+    assert _strip_thinking_tags("x<|tool_response>y") == "xy"
+
+
+def test_tool_response_plain_form_kept():
+    """No pipes, no strip — same rule as channel/end (mail-delimiter lesson)."""
+    assert _strip_thinking_tags("a<tool_response>b") == "a<tool_response>b"
+
+
+def test_tool_response_marker_streaming_by_char():
+    src = "intro <|tool_response|>visible answer"
+    assert _feed_by_char(src) == "intro visible answer"
 
 
 def test_truncated_channel_marker_dropped_at_flush():
