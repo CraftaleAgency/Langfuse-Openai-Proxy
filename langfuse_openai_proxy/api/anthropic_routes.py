@@ -29,7 +29,12 @@ from ..domain.anthropic_translator import (
     openai_to_anthropic_response,
     openai_to_anthropic_stream,
 )
-from ..domain.models import ChatRequest, Credentials, parse_combined_credentials
+from ..domain.models import (
+    ChatRequest,
+    Credentials,
+    parse_combined_credentials,
+    sanitize_attribution,
+)
 from ..domain.services import TracingService
 from ..infrastructure.config import Settings
 from ..infrastructure.langfuse_client import create_langfuse_client
@@ -356,6 +361,10 @@ async def create_message(
     request: Request,
     authorization: str | None = Header(None),
     x_api_key: str | None = Header(None, alias="x-api-key"),
+    x_trace_name: str | None = Header(None, alias="X-Langfuse-Trace-Name"),
+    x_session_id: str | None = Header(None, alias="X-Langfuse-Session-Id"),
+    x_user_id: str | None = Header(None, alias="X-Langfuse-User-Id"),
+    x_tags: str | None = Header(None, alias="X-Langfuse-Tags"),
     settings: Settings = Depends(get_settings),
 ):
     """Translate an Anthropic /v1/messages call to OpenAI and back."""
@@ -366,6 +375,10 @@ async def create_message(
     body = await request.json()
     requested_model = body.get("model", "")
     physical_model = _resolve_physical_model(requested_model, settings)
+
+    attribution = sanitize_attribution(
+        trace_name=x_trace_name, session_id=x_session_id, user_id=x_user_id, tags=x_tags
+    )
 
     openai_req = anthropic_to_openai(body)
     # Re-pin model to the physical upstream name (anthropic_to_openai forwards
@@ -446,6 +459,7 @@ async def create_message(
                 apply_max_tokens_floor=False,
                 guard_from_first_token=guard_from_first_token,
                 acquired_slot=slot,
+                attribution=attribution,
             )
             chunk_iter = _gen_openai_chunks(openai_sse)
             translator = openai_to_anthropic_stream(
@@ -525,7 +539,7 @@ async def create_message(
 
     openai_resp = await service.chat_completion(
         credentials, chat_request, host,
-        apply_max_tokens_floor=False, acquired_slot=slot,
+        apply_max_tokens_floor=False, acquired_slot=slot, attribution=attribution,
     )
     anthro_resp = openai_to_anthropic_response(openai_resp, original_model=original_model)
     return JSONResponse(content=anthro_resp)

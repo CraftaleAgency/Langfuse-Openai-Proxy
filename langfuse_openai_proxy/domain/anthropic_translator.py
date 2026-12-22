@@ -10,9 +10,47 @@ event-sequence rationale.
 
 import asyncio
 import json
+import logging
 import time
 from collections.abc import AsyncIterator
 from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+def split_tool_args(raw: str) -> list[str]:
+    """Split tool-call arguments into one JSON object string per tool call.
+
+    Small models sometimes emit two calls as one concatenated argument string
+    (`{"a":1}{"b":2}`), which Claude Code rejects as unparseable. Returns the
+    top-level JSON objects as their original text slices. Anything else
+    (empty, a single object, invalid JSON, non-object values) comes back as
+    `[raw]` unchanged so the existing behavior and Claude Code's own validation
+    still apply.
+    """
+    if not raw or not raw.strip():
+        return [raw]
+    dec = json.JSONDecoder()
+    out: list[str] = []
+    i, n = 0, len(raw)
+    while i < n:
+        while i < n and raw[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        try:
+            obj, j = dec.raw_decode(raw, i)
+        except json.JSONDecodeError:
+            return [raw]
+        if not isinstance(obj, dict):
+            return [raw]
+        out.append(raw[i:j])
+        i = j
+    if len(out) <= 1:
+        return [raw]
+    logger.warning("[shim] split %d concatenated tool calls", len(out))
+    return out
+
 
 # ---------------------------------------------------------------------------
 # SSE helpers
@@ -274,18 +312,24 @@ def openai_to_anthropic_response(
 
     for tc in message.get("tool_calls") or []:
         fn = tc.get("function") or {}
-        try:
-            tool_input = json.loads(fn.get("arguments", "{}"))
-        except json.JSONDecodeError:
-            tool_input = {"_raw": fn.get("arguments", "")}
-        content_blocks.append(
-            {
-                "type": "tool_use",
-                "id": tc.get("id", _toolu_id(len(content_blocks))),
-                "name": fn.get("name", ""),
-                "input": tool_input,
-            }
-        )
+        raw_args = fn.get("arguments", "{}")
+        if not isinstance(raw_args, str):
+            raw_args = json.dumps(raw_args)
+        for k, part in enumerate(split_tool_args(raw_args)):
+            try:
+                tool_input = json.loads(part)
+            except json.JSONDecodeError:
+                tool_input = {"_raw": part}
+            tool_id = tc.get("id", _toolu_id(len(content_blocks)))
+            content_blocks.append(
+                {
+                    "type": "tool_use",
+                    # Split calls need distinct ids.
+                    "id": tool_id if k == 0 else f"{tool_id}_{k}",
+                    "name": fn.get("name", ""),
+                    "input": tool_input,
+                }
+            )
 
     # Anthropic requires content to be a non-empty list. If the model returned
     # no content and no tool calls, emit a single short "(no output)" text block
@@ -627,18 +671,9 @@ async def openai_to_anthropic_stream(
             args_chunk = (tc_delta.get("function") or {}).get("arguments", "") or ""
             buf["full_args"] += args_chunk
             new_slice = args_chunk  # OpenAI sends the delta, not cumulative
-            if new_slice:
-                events.append(
-                    _sse(
-                        "content_block_delta",
-                        {
-                            "type": "content_block_delta",
-                            "index": idx,
-                            "delta": {"type": "input_json_delta", "partial_json": new_slice},
-                        },
-                    )
-                )
-                buf["emitted_len"] += len(new_slice)
+            # Args are held back and sent at stream end (see the close loop) so
+            # concatenated calls can be split before Claude Code sees them.
+            buf["emitted_len"] += len(new_slice)
 
         for evt in events:
             yield evt
@@ -670,9 +705,43 @@ async def openai_to_anthropic_stream(
             )
             state.output_chars += len("(no output)")
 
+    # Tool args were buffered: flush them now, splitting concatenated calls.
+    tool_by_block = {b["block_index"]: b for b in state.tool_buffers.values()}
+
     # Close all open blocks in index order.
     for idx in sorted(state.open_blocks.keys()):
         blk = state.open_blocks[idx]
+        if blk["type"] == "tool_use" and not blk["closed"]:
+            buf = tool_by_block[idx]
+            for k, part in enumerate(split_tool_args(buf["full_args"])):
+                bidx = idx
+                if k > 0:
+                    bidx = state.next_index
+                    state.next_index += 1
+                    yield _sse(
+                        "content_block_start",
+                        {
+                            "type": "content_block_start",
+                            "index": bidx,
+                            "content_block": {
+                                "type": "tool_use",
+                                "id": f"{buf['id']}_{k}",
+                                "name": buf["name"],
+                                "input": {},
+                            },
+                        },
+                    )
+                if part:
+                    yield _sse(
+                        "content_block_delta",
+                        {
+                            "type": "content_block_delta",
+                            "index": bidx,
+                            "delta": {"type": "input_json_delta", "partial_json": part},
+                        },
+                    )
+                if k > 0:
+                    yield _sse("content_block_stop", {"type": "content_block_stop", "index": bidx})
         if not blk["closed"]:
             # Anthropic requires thinking blocks to receive a signature_delta
             # before the stop so clients can persist provenance. We synthesize
