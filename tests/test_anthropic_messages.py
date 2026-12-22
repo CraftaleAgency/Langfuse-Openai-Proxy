@@ -66,7 +66,9 @@ class FakeTracingService:
         host: str,
         apply_max_tokens_floor: bool = True,
         acquired_slot: Any = None,
+        attribution: Any = None,
     ) -> dict[str, Any]:
+        self.captured_attribution = attribution
         self.captured_requests.append(request)
         self.captured_apply_floor.append(apply_max_tokens_floor)
         self.captured_slots.append(acquired_slot)
@@ -146,7 +148,9 @@ class FakeTracingService:
         *,
         guard_from_first_token: bool = False,
         acquired_slot: Any = None,
+        attribution: Any = None,
     ) -> AsyncIterator[str]:
+        self.captured_attribution = attribution
         self.captured_requests.append(request)
         self.captured_apply_floor.append(apply_max_tokens_floor)
         if self.behavior == "stream_error":
@@ -1340,5 +1344,27 @@ async def test_non_streaming_empty_emits_no_output_safeguard(client_factory):
         body = resp.json()
         assert body["content"] == [{"type": "text", "text": "(no output)"}]
         assert body["stop_reason"] == "end_turn"
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_messages_accepts_langfuse_attribution_headers(client_factory):
+    settings = _make_settings()
+    client, svc = client_factory(settings, behavior="text")
+    try:
+        resp = await client.post(
+            "/v1/messages",
+            headers={
+                "x-api-key": SECRET,
+                "content-type": "application/json",
+                "X-Langfuse-Session-Id": "sess-1",
+                "X-Langfuse-Trace-Name": "claude-code",
+            },
+            json=_msg_body(stream=False),
+        )
+        assert resp.status_code == 200
+        assert svc[0].captured_attribution.session_id == "sess-1"
+        assert svc[0].captured_attribution.trace_name == "claude-code"
     finally:
         await client.aclose()
