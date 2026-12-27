@@ -156,6 +156,30 @@ async def list_models(
         if alias not in seen and target in entries_by_id:
             data["data"].append({**entries_by_id[target], "id": alias})
             seen.add(alias)
+
+    # Multi-upstream: models mapped to secondary upstreams (@id suffix) are
+    # served by those backends, so advertise them here too — Odysseus's UI
+    # reads this list and would otherwise never show the sidecar models.
+    import time as _time
+
+    from .multi_upstream import split_upstream_suffix
+
+    for pattern, physical in settings.upstream_model_map.items():
+        # Exact entries only: globs are incoming-name patterns, not listable ids.
+        if pattern.endswith("*"):
+            continue
+        model_id, uid = split_upstream_suffix(physical)
+        if uid not in settings.upstreams or model_id in seen:
+            continue
+        data["data"].append(
+            {
+                "id": model_id,
+                "object": "model",
+                "created": int(_time.time()),
+                "owned_by": f"upstream:{uid}",
+            }
+        )
+        seen.add(model_id)
     return data
 
 
@@ -285,6 +309,25 @@ async def chat_completions(
     chat_request = ChatRequest(
         model=model, messages=messages, stream=stream, extra_params=extra_params
     )
+
+    # Multi-upstream: UPSTREAM_MODEL_MAP (pattern:physical@upstream pairs)
+    # selects a secondary OpenAI-compatible backend for matching models.
+    # Matched requests swap transport for a SidecarTracingService (shared
+    # pipeline/limits/tracing reused from the base service); everything
+    # else keeps the default Ollama upstream untouched.
+    from .multi_upstream import SidecarTracingService, resolve_upstream_for_model
+
+    physical, upstream = resolve_upstream_for_model(
+        settings.upstream_model_map, settings.upstreams, model, default_physical=model
+    )
+    if upstream is not None:
+        tracing_service = SidecarTracingService(tracing_service, upstream)
+        chat_request = ChatRequest(
+            model=physical,
+            messages=messages,
+            stream=stream,
+            extra_params=SidecarTracingService._prepare_request(extra_params),
+        )
 
     # Reject unknown models (immediate 404) and take a generation slot with a
     # queue timeout (429) BEFORE building the StreamingResponse — once SSE

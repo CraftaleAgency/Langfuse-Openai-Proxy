@@ -40,6 +40,8 @@ services:
       - TOOL_FIRST_NUDGE=${TOOL_FIRST_NUDGE:-true}
       - CHAT_THINK_OFF=${CHAT_THINK_OFF:-false}
       - NATIVE_IMAGES_LAST_ONLY=${NATIVE_IMAGES_LAST_ONLY:-false}
+      - UPSTREAMS_JSON=${UPSTREAMS_JSON:-}
+      - UPSTREAM_MODEL_MAP=${UPSTREAM_MODEL_MAP:-}
     networks:
       default: {}
       dokploy-network:

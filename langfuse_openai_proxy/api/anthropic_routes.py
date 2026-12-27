@@ -367,6 +367,19 @@ async def create_message(
     requested_model = body.get("model", "")
     physical_model = _resolve_physical_model(requested_model, settings)
 
+    # Multi-upstream: ANTHROPIC_MODEL_MAP physical models may carry an
+    # `@upstream` suffix (`loyal-qwen3-27b@loyal`). Matched requests swap
+    # transport for a SidecarTracingService — shared pipeline/limits reused,
+    # Ollama-native thinking control is skipped (llama-server has no `think`).
+    from .multi_upstream import SidecarTracingService, resolve_upstream_for_model
+
+    physical_model, upstream = resolve_upstream_for_model(
+        settings.anthropic_model_map,
+        settings.upstreams,
+        requested_model,
+        default_physical=settings.anthropic_default_model,
+    )
+
     openai_req = anthropic_to_openai(body)
     # Re-pin model to the physical upstream name (anthropic_to_openai forwards
     # whatever the client sent, which is the Anthropic alias, not the Ollama name).
@@ -407,6 +420,16 @@ async def create_message(
     _maybe_apply_budget_passthrough(body, profile, chat_request)
 
     service = _build_tracing_service(settings)
+    if upstream is not None:
+        # Sidecar upstream: no Ollama-native thinking control (llama-server has
+        # no `think`); reasoning arrives as reasoning_format=none inline <think>
+        # in content, stripped by the shared pipeline. Force the /v1 path.
+        chat_request.extra_params.pop("think", None)
+        chat_request.extra_params.pop("ollama_native", None)
+        service = SidecarTracingService(service, upstream)
+        chat_request.extra_params = SidecarTracingService._prepare_request(
+            chat_request.extra_params
+        )
     host = settings.langfuse_default_host
     # Local callers (no Cloudflare 524 ceiling) get a generation-only guard that
     # excludes cold model-load time; the cloud path keeps the total stream-open cap.

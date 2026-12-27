@@ -392,6 +392,20 @@ class Settings:
     model_alias_raw: str = os.environ.get("MODEL_ALIAS", "")
     model_aliases: dict[str, str] = field(default_factory=dict)
 
+    # --- Multi-upstream routing (secondary OpenAI-compatible backends) -------
+    # JSON list of secondary upstreams:
+    #   [{"id": "loyal", "baseUrl": "http://100.114.143.24:11435/v1",
+    #     "apiKey": "<LOYAL_SIDECAR_KEY>"}]
+    # A model-map entry whose physical model carries an `@id` suffix routes
+    # to that upstream instead of UPSTREAM_BASE_URL. See multi_upstream.py.
+    upstreams_raw: str = os.environ.get("UPSTREAMS_JSON", "")
+    upstreams: dict = field(default_factory=dict)
+    # Generic /v1 route map, same syntax as ANTHROPIC_MODEL_MAP plus the
+    # `@upstream` suffix on the physical model:
+    #   "loyal-qwen3-27b:loyal-qwen3-27b@loyal"
+    upstream_model_map_raw: str = os.environ.get("UPSTREAM_MODEL_MAP", "")
+    upstream_model_map: dict[str, str] = field(default_factory=dict)
+
     def __post_init__(self) -> None:
         # frozen=True blocks normal assignment, so use object.__setattr__.
         if not self.extra_authorized_keys:
@@ -426,3 +440,13 @@ class Settings:
             object.__setattr__(self, "num_ctx_map", _parse_num_ctx_map(self.num_ctx_map_raw))
         if not self.model_aliases:
             object.__setattr__(self, "model_aliases", _parse_model_alias(self.model_alias_raw))
+        if not self.upstreams:
+            from .multi_upstream import parse_upstreams
+
+            object.__setattr__(self, "upstreams", parse_upstreams(self.upstreams_raw))
+        if not self.upstream_model_map:
+            object.__setattr__(
+                self,
+                "upstream_model_map",
+                _parse_anthropic_model_map(self.upstream_model_map_raw),
+            )
