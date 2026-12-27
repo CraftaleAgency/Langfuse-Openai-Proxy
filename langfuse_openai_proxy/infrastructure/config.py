@@ -441,7 +441,7 @@ class Settings:
         if not self.model_aliases:
             object.__setattr__(self, "model_aliases", _parse_model_alias(self.model_alias_raw))
         if not self.upstreams:
-            from .multi_upstream import parse_upstreams
+            from ..api.multi_upstream import parse_upstreams
 
             object.__setattr__(self, "upstreams", parse_upstreams(self.upstreams_raw))
         if not self.upstream_model_map:
