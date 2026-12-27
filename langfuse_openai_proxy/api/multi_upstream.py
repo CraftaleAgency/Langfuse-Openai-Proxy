@@ -38,8 +38,8 @@ from dataclasses import dataclass
 from openai import AsyncOpenAI
 
 from ..infrastructure.openai_client import create_openai_client
-from .errors import UpstreamError
-from .services import TracingService
+from ..domain.errors import UpstreamError
+from ..domain.services import TracingService
 
 logger = logging.getLogger(__name__)
 
